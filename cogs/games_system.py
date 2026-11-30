@@ -869,13 +869,26 @@ class LobbyView(discord.ui.View):
 
 
 
-class RouletteJoinView(discord.ui.View):
-    """دخول / خروج — عداد أو زر بدء."""
+# رتبة مسموح لها بالدخول لروليت2 بدون انفايت
+ROULETTE2_VIP_ROLE_ID = 1471206030473035943
+# مدة صلاحية الدعوة للدخول (ساعة)
+ROULETTE2_INVITE_WINDOW = 3600
 
-    def __init__(self, cog: "GamesSystem", channel_id: int, show_start: bool = False):
+
+class RouletteJoinView(discord.ui.View):
+    """دخول / خروج — عداد أو زر بدء. يدعم وضع invite_only لروليت2."""
+
+    def __init__(
+        self,
+        cog: "GamesSystem",
+        channel_id: int,
+        show_start: bool = False,
+        invite_only: bool = False,
+    ):
         super().__init__(timeout=900)
         self.cog = cog
         self.channel_id = channel_id
+        self.invite_only = bool(invite_only)
         if show_start:
             btn = discord.ui.Button(label="بدء", style=discord.ButtonStyle.success, emoji="▶️", row=1)
 
@@ -923,6 +936,21 @@ class RouletteJoinView(discord.ui.View):
         if len(players) >= max_p:
             await interaction.response.send_message(f"ممتلئة (حد {max_p}).", ephemeral=True)
             return
+
+        # روليت2: الجالب أو المجلوب خلال الساعة / الأونر / الرتبة الخاصة / هوست
+        if st.get("invite_only") or self.invite_only:
+            if not await self.cog._can_join_roulette2(interaction.user, st):
+                await interaction.response.send_message(
+                    "❌ هالروليت للمدعوين فقط.\n"
+                    "تقدر تدخل إذا:\n"
+                    "• جبت عضو خلال آخر ساعة\n"
+                    "• أو انضميت عبر دعوة خلال آخر ساعة\n"
+                    "• أو عندك الرتبة المسموحة\n"
+                    "• أو أنت أونر السيرفر / فاتح الروليت",
+                    ephemeral=True,
+                )
+                return
+
         st["players"][uid] = interaction.user.display_name
         await interaction.response.send_message("تم دخولك للروليت ✅", ephemeral=True)
         await self.cog._roulette_refresh(st)
@@ -1555,6 +1583,136 @@ class EditGamesView(discord.ui.View):
 class GamesSystem(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        # كاش الدعوات لتتبع من جاب عضو مؤخراً (لـ روليت2)
+        self._invite_cache: dict[int, dict[str, int]] = {}  # guild_id -> {code: uses}
+        self._recent_inviters: dict[int, dict[int, float]] = {}  # guild_id -> {user_id: ts}
+
+    async def cog_load(self):
+        self.bot.loop.create_task(self._warmup_invites())
+
+    async def _warmup_invites(self):
+        await self.bot.wait_until_ready()
+        for guild in self.bot.guilds:
+            try:
+                invites = await guild.invites()
+                self._invite_cache[guild.id] = {i.code: i.uses or 0 for i in invites}
+            except discord.Forbidden:
+                self._invite_cache[guild.id] = {}
+            except Exception:
+                self._invite_cache[guild.id] = {}
+
+    def _mark_invite_eligible(self, guild_id: int, *user_ids: int):
+        """سجّل يوزرات مؤهلين لروليت2 (الجالب + المجلوب) لمدة ساعة."""
+        m = self._recent_inviters.setdefault(guild_id, {})
+        now = time.time()
+        for uid in user_ids:
+            if uid:
+                m[int(uid)] = now
+
+    def _is_invite_eligible(self, guild_id: int, user_id: int) -> bool:
+        m = self._recent_inviters.get(guild_id) or {}
+        ts = m.get(user_id)
+        if not ts:
+            return False
+        if time.time() - ts > ROULETTE2_INVITE_WINDOW:
+            m.pop(user_id, None)
+            return False
+        return True
+
+    async def _can_join_roulette2(self, member: discord.Member | discord.User, st: dict) -> bool:
+        """من يقدر يدخل روليت2: هوست / أونر / رتبة خاصة / جاب انفايت أو انجاب خلال الساعة."""
+        uid = member.id
+        if uid == st.get("host_id"):
+            return True
+        guild = getattr(member, "guild", None)
+        if guild is None:
+            return False
+        if guild.owner_id == uid:
+            return True
+        # رتبة خاصة
+        if isinstance(member, discord.Member):
+            if any(r.id == ROULETTE2_VIP_ROLE_ID for r in member.roles):
+                return True
+        if self._is_invite_eligible(guild.id, uid):
+            return True
+        return False
+
+    def _active_roulette2_channel(self, guild_id: int):
+        """روم روليت2 المفتوحة حالياً (مرحلة join) إن وجدت."""
+        for st in _ACTIVE.values():
+            if (
+                st.get("type") == "roulette"
+                and st.get("invite_only")
+                and st.get("phase") == "join"
+            ):
+                ch = self.bot.get_channel(st.get("channel_id") or 0)
+                if ch and getattr(ch, "guild", None) and ch.guild.id == guild_id:
+                    return ch
+        return None
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        """تتبع الجالب + المجلوب — فقط أثناء روليت2 مفتوحة."""
+        if member.bot:
+            return
+        guild = member.guild
+        inviter_id = None
+        try:
+            invites = await guild.invites()
+            current = {i.code: i.uses or 0 for i in invites}
+            previous = self._invite_cache.get(guild.id, {})
+            for code, uses in current.items():
+                if uses > previous.get(code, 0):
+                    inv = next((i for i in invites if i.code == code), None)
+                    if inv and inv.inviter:
+                        inviter_id = inv.inviter.id
+                    break
+            self._invite_cache[guild.id] = current
+        except discord.Forbidden:
+            return
+        except Exception:
+            return
+        if not inviter_id or inviter_id == member.id:
+            return
+        # بس إذا في روليت2 شغّالة حالياً
+        roulette_ch = self._active_roulette2_channel(guild.id)
+        if roulette_ch is None:
+            return
+        self._mark_invite_eligible(guild.id, inviter_id, member.id)
+        asyncio.create_task(
+            self._announce_roulette2_eligible(roulette_ch, inviter_id, member)
+        )
+
+    async def _announce_roulette2_eligible(
+        self, channel, inviter_id: int, member: discord.Member
+    ):
+        """رسالة في روم الروليت: منشن الجالب + المجلوب، تُحذف بعد 5 ثواني."""
+        if channel is None:
+            return
+        try:
+            msg = await channel.send(
+                f"🎉 <@{inviter_id}> جبت {member.mention}!\n"
+                f"✅ أنتم الاثنين تقدرون تشاركون في روليت"
+            )
+        except Exception:
+            return
+        await asyncio.sleep(5)
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+
+    @commands.Cog.listener()
+    async def on_invite_create(self, invite: discord.Invite):
+        if invite.guild:
+            cache = self._invite_cache.setdefault(invite.guild.id, {})
+            cache[invite.code] = invite.uses or 0
+
+    @commands.Cog.listener()
+    async def on_invite_delete(self, invite: discord.Invite):
+        if invite.guild:
+            cache = self._invite_cache.get(invite.guild.id, {})
+            cache.pop(invite.code, None)
 
     def _busy(self, channel_id: int) -> bool:
         return channel_id in _ACTIVE
@@ -2758,6 +2916,59 @@ class GamesSystem(commands.Cog):
         if lobby_mode == "timer":
             asyncio.create_task(self._roulette_countdown(ctx.channel.id))
 
+    # ===== روليت2 (انفايت فقط + زر بدء) — نفس شكل الروليت العادية =====
+    @commands.command(name="روليت2")
+    async def cmd_roulette2(self, ctx: commands.Context):
+        """نفس شكل روليت العادية، لكن دخول للجالب/المجلوب خلال ساعة + أونر + رتبة. زر بدء للهوس. طرد 30ث."""
+        if not await self._guard(ctx, "roulette"):
+            return
+        cfg = await _cfg(ctx.guild.id)
+        per = int(cfg.get("roulette_max_per_page") or 20)
+        turn_timeout = 30  # ثابت
+        lobby_mode = "button"  # زر بدء فقط
+        _mn, _mx = await _player_limits(ctx.guild.id, "roulette", 2, 1000)
+        # نفس شكل الروليت العادية تماماً
+        emb = discord.Embed(
+            title="🎡 روليت",
+            description="للدخول على اللعبة اضغط **دخول**",
+            color=discord.Color.from_rgb(20, 24, 40),
+        )
+        emb.set_author(name="اضغط «بدء» لما تجهزوا")
+        emb.set_footer(text=f"(1/{_mx}) · دور الطرد: {turn_timeout}ث")
+        try:
+            if ctx.guild and ctx.guild.icon:
+                emb.set_thumbnail(url=ctx.guild.icon.url)
+        except Exception:
+            pass
+        emb.set_image(url="attachment://roulette.jpg")
+        view = RouletteJoinView(
+            self,
+            ctx.channel.id,
+            show_start=True,
+            invite_only=True,
+        )
+        file = _roulette_file()
+        if file:
+            msg = await ctx.send(embed=emb, view=view, file=file)
+        else:
+            msg = await ctx.send(embed=emb, view=view)
+        st = {
+            "type": "roulette",
+            "phase": "join",
+            "players": {ctx.author.id: ctx.author.display_name},
+            "host_id": ctx.author.id,
+            "msg_id": msg.id,
+            "per_page": per,
+            "timeout": turn_timeout,
+            "channel_id": ctx.channel.id,
+            "min_players": _mn,
+            "max_players": _mx,
+            "lobby_mode": lobby_mode,
+            "invite_only": True,
+        }
+        _ACTIVE[ctx.channel.id] = st
+        await self._roulette_refresh(st)
+
     async def _roulette_refresh(self, st: dict):
         ch = self.bot.get_channel(st["channel_id"])
         if not ch:
@@ -2770,6 +2981,8 @@ class GamesSystem(commands.Cog):
         mx = int(st.get("max_players") or 1000)
         mode = st.get("lobby_mode") or "timer"
         turn_t = int(st.get("timeout") or 30)
+        invite_only = bool(st.get("invite_only"))
+        # نفس شكل الروليت العادية دائماً
         emb = discord.Embed(
             title="🎡 روليت",
             description=f"اضغط **دخول** للانضمام" + chr(10) + f"اللاعبون: **{n}/{mx}**",
@@ -2788,24 +3001,30 @@ class GamesSystem(commands.Cog):
                 emb.set_thumbnail(url=g.icon.url)
         except Exception:
             pass
+        view = RouletteJoinView(
+            self,
+            st["channel_id"],
+            show_start=(mode == "button"),
+            invite_only=invite_only,
+        )
         file = _roulette_file()
         try:
             if file:
                 await msg.edit(
                     embed=emb,
                     attachments=[file],
-                    view=RouletteJoinView(self, st["channel_id"], show_start=(mode == "button")),
+                    view=view,
                 )
             else:
                 await msg.edit(
                     embed=emb,
-                    view=RouletteJoinView(self, st["channel_id"], show_start=(mode == "button")),
+                    view=view,
                 )
         except Exception:
             try:
                 await msg.edit(
                     embed=emb,
-                    view=RouletteJoinView(self, st["channel_id"], show_start=(mode == "button")),
+                    view=view,
                 )
             except Exception:
                 pass

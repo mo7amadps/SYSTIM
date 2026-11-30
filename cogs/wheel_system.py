@@ -15,20 +15,20 @@ SECTION = "wheel"
 
 PRIZES = {
     "normal": [
-        {"prize": "2 rob", "chance": 50},
-        {"prize": "4 rob", "chance": 20},
-        {"prize": "6 rob", "chance": 1},
-        {"prize": "8 rob", "chance": 0.1},
-        {"prize": "10 rob", "chance": 0.00001},
+        {"prize": "2 rob", "chance": 40},
+        {"prize": "4 rob", "chance": 40},
+        {"prize": "6 rob", "chance": 30},
+        {"prize": "8 rob", "chance": 10},
+        {"prize": "10 rob", "chance": 1},
     ],
     "super": [
         {"prize": "6 rob", "chance": 50},
         {"prize": "8 rob", "chance": 30},
         {"prize": "10 rob", "chance": 7},
         {"prize": "12 rob", "chance": 0.01},
-        {"prize": "14 rob", "chance": 0.00001},
-        {"prize": "16 rob", "chance": 0.00001},
-        {"prize": "18 rob", "chance": 0.00001},
+        {"prize": "14 rob", "chance": 0.01},
+        {"prize": "16 rob", "chance": 0.01},
+        {"prize": "100 rob", "chance": 0.00001},
     ],
 }
 
