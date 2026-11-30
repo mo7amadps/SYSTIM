@@ -941,12 +941,7 @@ class RouletteJoinView(discord.ui.View):
         if st.get("invite_only") or self.invite_only:
             if not await self.cog._can_join_roulette2(interaction.user, st):
                 await interaction.response.send_message(
-                    "❌ هالروليت للمدعوين فقط.\n"
-                    "تقدر تدخل إذا:\n"
-                    "• جبت عضو خلال آخر ساعة\n"
-                    "• أو انضميت عبر دعوة خلال آخر ساعة\n"
-                    "• أو عندك الرتبة المسموحة\n"
-                    "• أو أنت أونر السيرفر / فاتح الروليت",
+                    "❌ ما بتقدر تشارك بالروليت إلا إذا جبت إنفايت من طرفك (عضو جديد عن طريق دعوتك). وقتها بتقدر أنت والعضو اللي جبتَه تشاركوا بالروليت",
                     ephemeral=True,
                 )
                 return
