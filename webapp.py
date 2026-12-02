@@ -17,14 +17,24 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
 
+_systems_import_error = None
 try:
     from web.systems_panels import build_systems_html
-except Exception:
+except Exception as _e1:
     try:
         from systems_panels import build_systems_html  # fallback
-    except Exception:
+    except Exception as _e2:
+        _systems_import_error = f"{type(_e1).__name__}: {_e1} | fallback: {type(_e2).__name__}: {_e2}"
+
         def build_systems_html(*args, **kwargs):
-            return '<section class="card"><p class="muted">لوحة الأنظمة غير متاحة حالياً.</p></section>'
+            err = html.escape(str(_systems_import_error)[:400])
+            return (
+                '<section class="card warn">'
+                "<h3>لوحة الأنظمة غير متاحة حالياً</h3>"
+                '<p class="muted">تأكد إن ملف <code>web/systems_panels.py</code> موجود ومرفوع، ثم أعد نشر البوت على Railway.</p>'
+                f'<pre style="white-space:pre-wrap;direction:ltr;text-align:left;font-size:12px;opacity:.8">{err}</pre>'
+                "</section>"
+            )
 
 try:
     from web.security_panels import build_security_html
@@ -1018,9 +1028,14 @@ async def guild_detail(request: Request, guild_id: str):
                 only=tab,
                 xp_stats=xp_stats,
             )
+            if not systems_html or not str(systems_html).strip():
+                systems_html = (
+                    f'<section class="card warn"><p>لا محتوى لتبويب <code>{html.escape(tab)}</code>. '
+                    f"تأكد إن <code>systems_panels.py</code> محدّث ويحتوي قسم <code>{html.escape(tab)}</code>.</p></section>"
+                )
         except Exception as e:
             print(f"systems_html error: {e}")
-            systems_html = f'<section class="card warn"><p>تعذر تحميل اللوحة: {html.escape(str(e)[:200])}</p></section>'
+            systems_html = f'<section class="card warn"><p>تعذر تحميل اللوحة: {html.escape(str(e)[:300])}</p></section>'
 
     def row(label, value):
         return f"<div class='kv'><span>{label}</span><b>{value}</b></div>"
