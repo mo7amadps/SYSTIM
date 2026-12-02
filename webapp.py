@@ -999,7 +999,7 @@ async def guild_detail(request: Request, guild_id: str):
 
 
 
-    system_tabs = {"filter", "voice", "xp", "autorole", "tickets", "types", "wheel"}
+    system_tabs = {"filter", "voice", "xp", "autorole", "tickets", "types", "wheel", "embed"}
     systems_html = ""
     if tab in system_tabs:
         try:
@@ -1045,6 +1045,9 @@ async def guild_detail(request: Request, guild_id: str):
         ("ترفيه", [
             ("wheel", "عجلة"),
             ("games", "ألعاب"),
+        ]),
+        ("محتوى", [
+            ("embed", "إمبد"),
         ]),
         ("إعداد", [
             ("commands", "أوامر"),
@@ -1313,6 +1316,10 @@ async def guild_detail(request: Request, guild_id: str):
           <a class="card overview-link" href="/guild/{guild_id}?tab=autorole">
             <h2>🎭 أوتو رول</h2>
             {row("مفعّل", "نعم" if ar.get("enabled") else "—")}
+          </a>
+          <a class="card overview-link" href="/guild/{guild_id}?tab=embed">
+            <h2>🧩 الإمبد</h2>
+            <p class="muted">بانلات تفاعلية · خيارات · صور وألوان</p>
           </a>
           <a class="card overview-link" href="/guild/{guild_id}?tab=wheel">
             <h2>🎡 العجلة</h2>
@@ -1824,7 +1831,187 @@ async def wheel_reset_all(request: Request, guild_id: str):
     return RedirectResponse(f"/guild/{guild_id}?ok=تم تصفير كل النقاط", status_code=303)
 
 
+def _parse_hex_color(s: str) -> int:
+    raw = (s or "").strip().lstrip("#")
+    try:
+        return int(raw, 16) & 0xFFFFFF
+    except Exception:
+        return 0x5865F2
 
+
+@app.post("/guild/{guild_id}/embed-create")
+async def embed_create(
+    request: Request,
+    guild_id: str,
+    panel_id: str = Form(""),
+    title: str = Form(""),
+    description: str = Form(""),
+    image_url: str = Form(""),
+    color: str = Form("#5865F2"),
+):
+    redir = _require_auth(request)
+    if redir:
+        return redir
+    if not storage_ref:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=التخزين غير جاهز", status_code=303)
+    pid = "".join(c for c in (panel_id or "").strip() if c.isalnum() or c in "_-")[:32]
+    if not pid or not title.strip():
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=الاسم والعنوان مطلوبان", status_code=303)
+    panel_data = {
+        "title": title.strip()[:256],
+        "description": (description or "")[:4000],
+        "image_url": (image_url or "").strip() or None,
+        "color": _parse_hex_color(color),
+        "options": [],
+    }
+    result = await storage_ref.create_embed_panel(int(guild_id), pid, panel_data)
+    msgs = {"ok": "تم إنشاء البانل", "duplicate": "الاسم مستخدم مسبقاً", "limit": "وصلت الحد الأقصى للبانلات"}
+    return RedirectResponse(
+        f"/guild/{guild_id}?tab=embed&ok={msgs.get(result, result)}", status_code=303
+    )
+
+
+@app.post("/guild/{guild_id}/embed-update")
+async def embed_update(
+    request: Request,
+    guild_id: str,
+    panel_id: str = Form(""),
+    title: str = Form(""),
+    description: str = Form(""),
+    image_url: str = Form(""),
+    color: str = Form("#5865F2"),
+):
+    redir = _require_auth(request)
+    if redir:
+        return redir
+    if not storage_ref:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=التخزين غير جاهز", status_code=303)
+    ok = await storage_ref.update_embed_panel(
+        int(guild_id),
+        panel_id.strip(),
+        {
+            "title": title.strip()[:256],
+            "description": (description or "")[:4000],
+            "image_url": (image_url or "").strip() or None,
+            "color": _parse_hex_color(color),
+        },
+    )
+    return RedirectResponse(
+        f"/guild/{guild_id}?tab=embed&ok={'تم الحفظ' if ok else 'البانل غير موجود'}",
+        status_code=303,
+    )
+
+
+@app.post("/guild/{guild_id}/embed-delete")
+async def embed_delete(request: Request, guild_id: str, panel_id: str = Form("")):
+    redir = _require_auth(request)
+    if redir:
+        return redir
+    if storage_ref:
+        await storage_ref.delete_embed_panel(int(guild_id), panel_id.strip())
+    return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=تم الحذف", status_code=303)
+
+
+@app.post("/guild/{guild_id}/embed-option-add")
+async def embed_option_add(
+    request: Request,
+    guild_id: str,
+    panel_id: str = Form(""),
+    label: str = Form(""),
+    title: str = Form(""),
+    text: str = Form(""),
+    image_url: str = Form(""),
+    color: str = Form("#5865F2"),
+):
+    redir = _require_auth(request)
+    if redir:
+        return redir
+    if not storage_ref:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=التخزين غير جاهز", status_code=303)
+    label = (label or "").strip()[:25]
+    if not label:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=اسم الخيار مطلوب", status_code=303)
+    option = {
+        "label": label,
+        "title": (title or label)[:256],
+        "text": (text or "")[:4000],
+        "image_url": (image_url or "").strip() or None,
+        "color": _parse_hex_color(color),
+    }
+    result = await storage_ref.add_embed_option(int(guild_id), panel_id.strip(), option)
+    msgs = {
+        "ok": "تمت إضافة الخيار",
+        "not_found": "البانل غير موجود",
+        "duplicate": "خيار بنفس الاسم موجود",
+        "limit": "وصلت حد الخيارات",
+    }
+    return RedirectResponse(
+        f"/guild/{guild_id}?tab=embed&ok={msgs.get(result, result)}", status_code=303
+    )
+
+
+@app.post("/guild/{guild_id}/embed-option-remove")
+async def embed_option_remove(
+    request: Request,
+    guild_id: str,
+    panel_id: str = Form(""),
+    label: str = Form(""),
+):
+    redir = _require_auth(request)
+    if redir:
+        return redir
+    if storage_ref:
+        await storage_ref.remove_embed_option(int(guild_id), panel_id.strip(), label.strip())
+    return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=تم حذف الخيار", status_code=303)
+
+
+@app.post("/guild/{guild_id}/embed-publish")
+async def embed_publish(
+    request: Request,
+    guild_id: str,
+    panel_id: str = Form(""),
+    channel_id: str = Form(""),
+):
+    redir = _require_auth(request)
+    if redir:
+        return redir
+    if not storage_ref or not bot_ref:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=البوت أو التخزين غير جاهز", status_code=303)
+    try:
+        gid = int(guild_id)
+        cid = int(channel_id)
+    except Exception:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=قناة غير صالحة", status_code=303)
+    panel = await storage_ref.get_embed_panel(gid, panel_id.strip())
+    if not panel:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=البانل غير موجود", status_code=303)
+    options = panel.get("options") or []
+    if not options:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=أضف خيار واحد على الأقل قبل النشر", status_code=303)
+    guild = bot_ref.get_guild(gid)
+    ch = guild.get_channel(cid) if guild else None
+    if ch is None:
+        try:
+            ch = await bot_ref.fetch_channel(cid)
+        except Exception:
+            ch = None
+    if ch is None:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=ما قدرت أوصل للقناة", status_code=303)
+    try:
+        import discord
+        from cogs.embed_panel import PanelView, _build_main_embed
+
+        emb = _build_main_embed(panel)
+        view = PanelView(gid, panel_id.strip(), options)
+        await ch.send(embed=emb, view=view)
+        # سجّل الـ view عشان يضل شغال بعد الريستارت
+        bot_ref.add_view(view)
+    except Exception as e:
+        return RedirectResponse(
+            f"/guild/{guild_id}?tab=embed&ok=فشل النشر: {html.escape(str(e)[:80])}",
+            status_code=303,
+        )
+    return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=تم النشر بنجاح", status_code=303)
 
 
 
