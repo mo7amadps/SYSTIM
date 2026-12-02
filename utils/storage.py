@@ -914,6 +914,42 @@ class Storage:
             return removed
 
     @staticmethod
+    async def update_embed_panel(guild_id: int, panel_id: str, updates: dict) -> bool:
+        """حدّث حقول البانل (title/description/image_url/color) بدون لمس الخيارات."""
+        async with _lock:
+            data = _read()
+            gid = str(guild_id)
+            panels = data.get(gid, {}).get("embed_panels", {})
+            if panel_id not in panels:
+                return False
+            panel = panels[panel_id]
+            for key in ("title", "description", "image_url", "color"):
+                if key in updates:
+                    panel[key] = updates[key]
+            _write(data)
+            return True
+
+    @staticmethod
+    async def update_embed_option(
+        guild_id: int, panel_id: str, label: str, updates: dict
+    ) -> bool:
+        async with _lock:
+            data = _read()
+            gid = str(guild_id)
+            panels = data.get(gid, {}).get("embed_panels", {})
+            if panel_id not in panels:
+                return False
+            options = panels[panel_id].get("options", [])
+            for opt in options:
+                if opt.get("label") == label:
+                    for key in ("title", "text", "image_url", "color"):
+                        if key in updates:
+                            opt[key] = updates[key]
+                    _write(data)
+                    return True
+            return False
+
+    @staticmethod
     async def iter_all_panels():
         """لتسجيل الـ Views الدائمة (persistent views) من جديد لما البوت يعيد التشغيل."""
         async with _lock:

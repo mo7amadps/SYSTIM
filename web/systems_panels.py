@@ -315,6 +315,146 @@ def build_systems_html(guild, guild_id: str, conf: dict, role_picker, channel_pi
         f'<button type="submit" class="btn primary" style="background:linear-gradient(135deg,#c45c6a,#a84858)">تصفير الكل</button></form></section>'
     )
 
+    # ─── إمبد بانل ───
+    panels = conf.get("embed_panels") or {}
+    color_presets = [
+        ("#5865F2", "ديسكورد"),
+        ("#57F287", "أخضر"),
+        ("#FEE75C", "أصفر"),
+        ("#EB459E", "وردي"),
+        ("#ED4245", "أحمر"),
+        ("#00B0F4", "سماوي"),
+        ("#9B59B6", "بنفسجي"),
+        ("#F1C40F", "ذهبي"),
+        ("#2C2F33", "داكن"),
+        ("#FFFFFF", "أبيض"),
+    ]
+    presets_html = "".join(
+        f'<button type="button" class="color-swatch" title="{_esc(name)}" data-color="{c}" '
+        f'style="background:{c};width:28px;height:28px;border-radius:8px;border:2px solid rgba(255,255,255,.15);cursor:pointer"></button>'
+        for c, name in color_presets
+    )
+
+    create_card = (
+        f'<section class="card manage-card">'
+        f'<h3>✨ إنشاء بانل إمبد جديد</h3>'
+        f'<p class="muted">حد أقصى {5} بانلات · كل بانل حتى {6} خيارات بالقائمة</p>'
+        f'<form method="post" action="/guild/{guild_id}/embed-create" class="form manage-form">'
+        f'<div class="field"><label>اسم مختصر (إنجليزي، بدون مسافات)</label>'
+        f'<input type="text" name="panel_id" required pattern="[A-Za-z0-9_\\-]{{1,32}}" placeholder="rules" autocomplete="off"/></div>'
+        f'<div class="field"><label>عنوان الإمبد</label>'
+        f'<input type="text" name="title" required maxlength="256" placeholder="قوانين السيرفر" autocomplete="off"/></div>'
+        f'<div class="field"><label>الوصف</label>'
+        f'<textarea name="description" rows="4" maxlength="4000" placeholder="نص الإمبد الظاهر..." style="width:100%;background:rgba(0,0,0,.25);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;color:var(--text);font-family:inherit"></textarea></div>'
+        f'<div class="field"><label>رابط صورة (اختياري)</label>'
+        f'<input type="url" name="image_url" placeholder="https://..." autocomplete="off"/></div>'
+        f'<div class="field"><label>لون الإمبد</label>'
+        f'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:8px">{presets_html}</div>'
+        f'<input type="color" name="color_picker" value="#5865F2" style="width:48px;height:36px;border:none;background:transparent;cursor:pointer"/>'
+        f'<input type="text" name="color" value="#5865F2" maxlength="7" pattern="#[0-9A-Fa-f]{{6}}" style="width:110px;margin-inline-start:8px" class="color-hex"/></div>'
+        f'<button type="submit" class="btn primary">إنشاء البانل</button></form></section>'
+    )
+
+    panel_cards = []
+    for pid, pdata in panels.items():
+        opts = pdata.get("options") or []
+        color_hex = "#5865F2"
+        try:
+            cv = pdata.get("color")
+            if isinstance(cv, int):
+                color_hex = f"#{cv:06x}"
+            elif isinstance(cv, str) and cv.strip():
+                color_hex = cv if cv.startswith("#") else f"#{cv}"
+        except Exception:
+            pass
+        opts_rows = []
+        for o in opts:
+            oc = o.get("color") or ""
+            if isinstance(oc, int):
+                oc = f"#{oc:06x}"
+            opts_rows.append(
+                f'<div class="card" style="padding:14px;margin:10px 0;border-right:4px solid {_esc(oc or color_hex)}">'
+                f'<div class="kv"><span>الخيار بالقائمة</span><b>{_esc(o.get("label"))}</b></div>'
+                f'<div class="kv"><span>عنوان الرد</span><b>{_esc(o.get("title") or "—")}</b></div>'
+                f'<p class="muted" style="margin:6px 0;white-space:pre-wrap">{_esc((o.get("text") or "")[:200])}</p>'
+                f'{("<img src=\"" + _esc(o.get("image_url")) + "\" style=\"max-width:100%;max-height:120px;border-radius:10px;margin:6px 0\"/>") if o.get("image_url") else ""}'
+                f'<form method="post" action="/guild/{guild_id}/embed-option-remove" style="display:inline" '
+                f'onsubmit="return confirm(\'حذف الخيار؟\');">'
+                f'<input type="hidden" name="panel_id" value="{_esc(pid)}"/>'
+                f'<input type="hidden" name="label" value="{_esc(o.get("label"))}"/>'
+                f'<button type="submit" class="btn-mini" style="color:var(--danger)">حذف الخيار</button></form>'
+                f'</div>'
+            )
+        opts_html = "".join(opts_rows) or '<p class="muted">لا خيارات بعد — أضف من النموذج تحت</p>'
+
+        panel_cards.append(
+            f'<section class="card manage-card" style="margin-bottom:18px;border-top:3px solid {_esc(color_hex)}">'
+            f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">'
+            f'<h3 style="margin:0">📋 {_esc(pdata.get("title") or pid)} <code>{_esc(pid)}</code></h3>'
+            f'<form method="post" action="/guild/{guild_id}/embed-delete" onsubmit="return confirm(\'حذف البانل بالكامل؟\');">'
+            f'<input type="hidden" name="panel_id" value="{_esc(pid)}"/>'
+            f'<button type="submit" class="btn-mini" style="color:var(--danger)">حذف البانل</button></form></div>'
+            # تعديل البانل
+            f'<details open style="margin-top:12px"><summary style="cursor:pointer;font-weight:600;color:var(--primary)">⚙️ إعدادات الإمبد</summary>'
+            f'<form method="post" action="/guild/{guild_id}/embed-update" class="form manage-form" style="margin-top:10px">'
+            f'<input type="hidden" name="panel_id" value="{_esc(pid)}"/>'
+            f'<div class="field"><label>العنوان</label><input type="text" name="title" value="{_esc(pdata.get("title") or "")}" maxlength="256" required/></div>'
+            f'<div class="field"><label>الوصف</label><textarea name="description" rows="3" maxlength="4000" style="width:100%;background:rgba(0,0,0,.25);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;color:var(--text);font-family:inherit">{_esc(pdata.get("description") or "")}</textarea></div>'
+            f'<div class="field"><label>رابط صورة</label><input type="url" name="image_url" value="{_esc(pdata.get("image_url") or "")}" placeholder="https://..."/></div>'
+            f'<div class="field"><label>اللون</label>'
+            f'<input type="color" value="{_esc(color_hex)}" onchange="this.form.color.value=this.value" style="width:48px;height:36px;border:none;background:transparent;vertical-align:middle"/>'
+            f'<input type="text" name="color" value="{_esc(color_hex)}" maxlength="7" style="width:110px;margin-inline-start:8px"/></div>'
+            f'<button type="submit" class="btn primary">حفظ التعديلات</button></form></details>'
+            # الخيارات
+            f'<hr style="border-color:var(--stroke);margin:16px 0"/>'
+            f'<h4 style="margin:0 0 8px">خيارات القائمة <span class="badge">{len(opts)}/6</span></h4>'
+            f'{opts_html}'
+            f'<details style="margin-top:12px"><summary style="cursor:pointer;font-weight:600;color:var(--ok)">➕ إضافة خيار</summary>'
+            f'<form method="post" action="/guild/{guild_id}/embed-option-add" class="form manage-form" style="margin-top:10px">'
+            f'<input type="hidden" name="panel_id" value="{_esc(pid)}"/>'
+            f'<div class="field"><label>اسم الخيار بالقائمة (≤25 حرف)</label><input type="text" name="label" required maxlength="25" placeholder="قوانين الشات"/></div>'
+            f'<div class="field"><label>عنوان رسالة الرد</label><input type="text" name="title" required maxlength="256" placeholder="قوانين الشات"/></div>'
+            f'<div class="field"><label>نص الرد</label><textarea name="text" rows="3" maxlength="4000" required style="width:100%;background:rgba(0,0,0,.25);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;color:var(--text);font-family:inherit"></textarea></div>'
+            f'<div class="field"><label>رابط صورة الرد (اختياري)</label><input type="url" name="image_url" placeholder="https://..."/></div>'
+            f'<div class="field"><label>لون رد الخيار</label>'
+            f'<input type="color" value="#5865F2" onchange="this.form.color.value=this.value" style="width:48px;height:36px;border:none;background:transparent;vertical-align:middle"/>'
+            f'<input type="text" name="color" value="#5865F2" maxlength="7" style="width:110px;margin-inline-start:8px"/></div>'
+            f'<button type="submit" class="btn primary">إضافة الخيار</button></form></details>'
+            # نشر
+            f'<hr style="border-color:var(--stroke);margin:16px 0"/>'
+            f'<h4 style="margin:0 0 8px">📢 نشر البانل</h4>'
+            f'<form method="post" action="/guild/{guild_id}/embed-publish" class="form manage-form">'
+            f'<input type="hidden" name="panel_id" value="{_esc(pid)}"/>'
+            f'<div class="field"><label>القناة</label>'
+            f'<select name="channel_id" required style="width:100%;background:rgba(0,0,0,.25);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;color:var(--text)">'
+            f'{_text_channel_options(guild)}</select></div>'
+            f'<p class="muted" style="font-size:12px">اختَر القناة ثم انشر. إذا عدّلت الخيارات لاحقاً، أعد النشر لتحديث القائمة.</p>'
+            f'<button type="submit" class="btn primary">نشر الآن</button></form>'
+            f'</section>'
+        )
+
+    panels_html = "".join(panel_cards)
+    empty_panels = '<section class="card"><p class="muted">ما في بانلات بعد. أنشئ واحد من فوق.</p></section>'
+
+    sections["embed"] = (
+        f'<section class="card-head-row"><h2>🧩 بانلات الإمبد</h2>'
+        f'<p class="muted">أنشئ إمبد تفاعلي بقائمة منسدلة — كل خيار يرسل رد خاص (نص + صورة + لون)</p></section>'
+        f'{create_card}'
+        f'<section class="card-head-row" style="margin-top:20px"><h2>البانلات الحالية <span class="badge">{len(panels)}</span></h2></section>'
+        f'{panels_html or empty_panels}'
+        f'<script>'
+        f'document.querySelectorAll(".color-swatch").forEach(function(btn){{'
+        f'  btn.addEventListener("click",function(){{'
+        f'    var form=btn.closest("form"); if(!form) return;'
+        f'    var hex=btn.getAttribute("data-color");'
+        f'    var c=form.querySelector("input[name=color]");'
+        f'    var p=form.querySelector("input[type=color]");'
+        f'    if(c) c.value=hex; if(p) p.value=hex;'
+        f'  }});'
+        f'}});'
+        f'</script>'
+    )
+
     if only and only in sections:
         return sections[only]
-    return "".join(sections[k] for k in ("filter", "voice", "xp", "autorole", "tickets", "types", "wheel"))
+    return "".join(sections[k] for k in ("filter", "voice", "xp", "autorole", "tickets", "types", "wheel", "embed"))

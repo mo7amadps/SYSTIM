@@ -29,13 +29,21 @@ def _build_main_embed(panel: dict) -> discord.Embed:
 
 
 def _build_option_embed(option: dict) -> discord.Embed:
-    embed = branded_embed(
+    raw_color = option.get("color")
+    if isinstance(raw_color, int):
+        color_val = raw_color
+    elif isinstance(raw_color, str) and raw_color.strip():
+        color_val = _parse_color(raw_color)
+    else:
+        color_val = discord.Color.blurple().value
+    embed = discord.Embed(
         title=option.get("title") or option.get("label"),
         description=option.get("text") or None,
-        color=discord.Color.blurple(),
+        color=color_val,
     )
     if option.get("image_url"):
         embed.set_image(url=option["image_url"])
+    embed.set_footer(text=CREDITS_TEXT)
     return embed
 
 
