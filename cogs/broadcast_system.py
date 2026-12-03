@@ -141,6 +141,7 @@ _ONLINE_STATUSES = {
 }
 _presence_cache: dict[int, tuple[float, set[int]]] = {}
 _presence_locks: dict[int, asyncio.Lock] = {}
+_presence_stats: dict[int, dict] = {}   # تشخيص آخر تحديث لكل سيرفر
 
 
 def _member_is_online(member) -> bool:
@@ -219,6 +220,17 @@ async def _refresh_presence_cache(guild: discord.Guild, wait: bool = False) -> N
     if lock.locked() and not wait:
         return
     async with lock:
+        started = time.monotonic()
+        stat = {
+            "chunk_ok": False,
+            "fetched": 0,
+            "chunk_online": 0,
+            "memory_online": 0,
+            "bots_online": 0,
+            "final": 0,
+            "seconds": 0.0,
+            "at": time.time(),
+        }
         try:
             await _ensure_members_cached(guild)
             member_count = int(getattr(guild, "member_count", 0) or 0)
@@ -228,9 +240,11 @@ async def _refresh_presence_cache(guild: discord.Guild, wait: bool = False) -> N
             try:
                 fetched = await _request_presence_chunk(guild, timeout)
                 chunk_ok = True
+                stat["fetched"] = len(fetched or [])
                 for member in fetched or []:
                     if not member.bot and _member_is_online(member):
                         online.add(member.id)
+                stat["chunk_online"] = len(online)
             except Exception:
                 logger.warning(
                     "presence chunk failed for guild %s; keeping memory snapshot",
@@ -238,8 +252,22 @@ async def _refresh_presence_cache(guild: discord.Guild, wait: bool = False) -> N
                     exc_info=True,
                 )
             for member in guild.members:
-                if not member.bot and _member_is_online(member):
+                if member.bot:
+                    if _member_is_online(member):
+                        stat["bots_online"] += 1
+                elif _member_is_online(member):
                     online.add(member.id)
+            stat.update(
+                chunk_ok=chunk_ok,
+                final=len(online),
+                seconds=round(time.monotonic() - started, 1),
+                at=time.time(),
+            )
+            stat["memory_online"] = sum(
+                1 for m in guild.members if not m.bot and _member_is_online(m)
+            )
+            _presence_stats[guild.id] = stat
+            logger.info("presence refresh guild=%s %s", guild.id, stat)
             if online and chunk_ok:
                 _presence_cache[guild.id] = (time.monotonic(), online)
             elif online and guild.id not in _presence_cache:
@@ -778,6 +806,7 @@ class BroadcastSystem(commands.Cog):
         self._active_broadcasts: dict[int, dict] = {}
         self._resume_started = False
         self._presence_task: asyncio.Task | None = None
+        self._last_panel_counts: dict[int, tuple[int, int, int]] = {}
 
     async def cog_load(self):
         # الأزرار تبقى فعالة للبانلات القديمة بعد إعادة تشغيل البوت.
@@ -802,12 +831,29 @@ class BroadcastSystem(commands.Cog):
                     except Exception:
                         continue
                     if config.get("tokens"):
-                        _spawn_presence_refresh(guild)
+                        task = asyncio.create_task(self._refresh_and_update_panel(guild))
+                        _refresh_tasks.add(task)
+                        task.add_done_callback(_refresh_tasks.discard)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("presence loop iteration failed")
             await asyncio.sleep(PRESENCE_REFRESH_INTERVAL)
+
+    async def _refresh_and_update_panel(self, guild: discord.Guild) -> None:
+        """يحدّث الكاش، وبعدها يحدّث أرقام اللوحة إذا تغيّرت (عشان اللوحة ما تبقى قديمة)."""
+        lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
+        if lock.locked():
+            return
+        await _refresh_presence_cache(guild)
+        try:
+            counts = await _guild_presence_counts(guild)
+            if self._last_panel_counts.get(guild.id) == counts:
+                return
+            self._last_panel_counts[guild.id] = counts
+            await self._update_panel(guild)
+        except Exception:
+            logger.warning("auto panel update failed for guild %s", guild.id, exc_info=True)
 
     @commands.Cog.listener()
     async def on_ready(self):
@@ -1250,20 +1296,23 @@ class BroadcastSystem(commands.Cog):
         return True
 
     async def _refresh_panel(self, interaction: discord.Interaction) -> None:
-        config = await self._config(interaction.guild.id)
+        await self._update_panel(interaction.guild)
+
+    async def _update_panel(self, guild: discord.Guild) -> None:
+        config = await self._config(guild.id)
         message_id = config.get("message_id")
         channel_id = config.get("channel_id")
         if not message_id or not channel_id:
             return
 
-        channel = interaction.guild.get_channel(channel_id)
+        channel = guild.get_channel(channel_id)
         if channel is None:
             return
         try:
             panel_message = await channel.fetch_message(message_id)
             tokens = _token_records(config.get("tokens", []))
             text = config.get("message") or "لم يتم تحديد رسالة"
-            total, online, offline = await _guild_presence_counts(interaction.guild)
+            total, online, offline = await _guild_presence_counts(guild)
             embed = discord.Embed(
                 title="📡 لوحة البرودكاست",
                 description="يمكنك التحكم في البوت عن طريق الأزرار",
@@ -1878,6 +1927,17 @@ class BroadcastSystem(commands.Cog):
                 f"{chr(10)}🟢 أونلاين: **{online}**"
                 f"{chr(10)}⚫ أوفلاين: **{offline}**"
             )
+            st = _presence_stats.get(guild.id)
+            if st:
+                text += (
+                    f"{chr(10)}{chr(10)}🔧 تشخيص آخر جلب:"
+                    f"{chr(10)}• chunk نجح: **{'نعم' if st['chunk_ok'] else 'لا (انتهت المهلة/فشل)'}**"
+                    f"{chr(10)}• أعضاء رجعوا من الجلب: **{st['fetched']}** من {guild.member_count}"
+                    f"{chr(10)}• أونلاين من الجلب: **{st['chunk_online']}**"
+                    f"{chr(10)}• أونلاين من الذاكرة الحيّة: **{st['memory_online']}**"
+                    f"{chr(10)}• بوتات أونلاين (غير محسوبة): **{st['bots_online']}**"
+                    f"{chr(10)}• مدة الجلب: **{st['seconds']}ث**"
+                )
             await interaction.followup.send(text, ephemeral=True)
         except Exception as e:
             logger.exception("refresh-broad failed")
