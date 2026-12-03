@@ -1345,4 +1345,652 @@ class BroadcastSystem(commands.Cog):
             except Exception:
                 _spd = SEND_DELAY_SECONDS
             _spd = max(0.1, min(1.0, _spd))
-            embed.add_field(n
+            embed.add_field(name="⚡ السرعة", value=f"**`{_spd}s`**", inline=True)
+            embed.add_field(name="👥 الأعضاء", value=f"**`{total}`**", inline=True)
+            embed.add_field(name="🟢 أونلاين", value=f"**`{online}`**", inline=True)
+            embed.add_field(name="⚫ أوفلاين", value=f"**`{offline}`**", inline=True)
+            embed.set_footer(text="الأرقام = نفس قائمة البرود (بدون بوتات) · أونلاين = اللي ينرسل لهم")
+            await panel_message.edit(embed=embed, view=BroadcastPanelView(self))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            pass
+
+    async def show_add_token_modal(self, interaction: discord.Interaction):
+        if not await self._require_manage_bots(interaction):
+            return
+        await interaction.response.send_modal(AddTokenModal(self))
+
+    async def show_message_modal(self, interaction: discord.Interaction):
+        if not await self._require_admin(interaction):
+            return
+        await interaction.response.send_modal(BroadcastMessageModal(self))
+
+    async def show_broadcast_types(self, interaction: discord.Interaction):
+        if not await self._require_admin(interaction):
+            return
+        await interaction.response.send_message(
+            "اختر نوع الإرسال:",
+            view=BroadcastTypeView(self, interaction.user.id),
+            ephemeral=True,
+        )
+
+    async def _require_broadcast_access(self, interaction: discord.Interaction) -> bool:
+        """
+        فحص موحد لكل مسارات البرودكاست، بما فيها الأزرار والمودالات.
+
+        وجود Administrator وحده لا يكفي بعد ضبط رتبة whitelist؛ يجب أن
+        يجتمع مع الرتبة المحددة حتى لا يستطيع إداري غير مصرح له استخدام
+        لوحة الإرسال أو أوامر الإرسال النصية.
+        """
+        allowed = False
+        message = "هذه الميزة مخصصة لأعضاء الإدارة فقط."
+
+        if interaction.guild and isinstance(interaction.user, discord.Member):
+            member = interaction.user
+            if member.guild_permissions.administrator:
+                config = await self._config(interaction.guild.id)
+                whitelist_role_id = config.get("whitelist_role_id")
+                if not whitelist_role_id:
+                    allowed = True
+                elif any(role.id == whitelist_role_id for role in member.roles):
+                    allowed = True
+                else:
+                    message = (
+                        "حتى لو معك Administrator، لازم تكون معك رتبة "
+                        "whitelist الخاصة بالبرودكاست."
+                    )
+
+        if allowed:
+            return True
+
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return False
+
+    async def _require_admin(self, interaction: discord.Interaction) -> bool:
+        """اسم توافق داخلي قديم؛ كل عمليات البرودكاست تستخدم الفحص الموحد."""
+        return await self._require_broadcast_access(interaction)
+
+    async def _require_manage_bots(self, interaction: discord.Interaction) -> bool:
+        """إضافة/إزالة توكنات البرود: أعلى رتبة أو رتبة whitelist البرود."""
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            msg = "هذا الأمر داخل السيرفر فقط."
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+            return False
+        config = await self._config(interaction.guild.id)
+        if _can_manage_broadcast_bots(interaction.user, config):
+            return True
+        msg = "ما عندك صلاحية إدارة بوتات البرود." + chr(10) + "المسموح: **أعلى رتبة بالسيرفر** أو **رتبة البرود** المعتمدة."
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+        return False
+
+    async def save_token(self, interaction: discord.Interaction, token: str):
+        if not await self._require_manage_bots(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        config = await self._config(interaction.guild.id)
+        records = _token_records(config.get("tokens", []))
+        try:
+            for record in records:
+                try:
+                    if decrypt_token(record["encrypted_token"]) == token:
+                        await interaction.followup.send(
+                            "هذا البوت موجود بالفعل.",
+                            ephemeral=True,
+                        )
+                        return
+                except Exception:
+                    continue
+
+            bot_user, reason = await self._validate_plain_token(token)
+            if bot_user is None:
+                message = (
+                    "التوكن غير صالح."
+                    if reason == "invalid_token"
+                    else "تعذر فحص التوكن حالياً. حاول مرة ثانية."
+                )
+                await interaction.followup.send(message, ephemeral=True)
+                return
+
+            bot_tag = str(bot_user)
+            bot_id = bot_user.id
+            record = {
+                "id": f"bot_{bot_user.id}",
+                "name": str(bot_user),
+                "bot_id": bot_user.id,
+                "encrypted_token": encrypt_token(token),
+                "status": "valid",
+                "last_checked_at": _now_iso(),
+                "last_error": None,
+            }
+            if any(item.get("id") == record["id"] for item in records):
+                await interaction.followup.send(
+                    "هذا البوت موجود بالفعل.",
+                    ephemeral=True,
+                )
+                return
+            records.append(record)
+            await Storage.update_guild(
+                interaction.guild.id,
+                TOKEN_SECTION,
+                {"tokens": records},
+            )
+            invite = discord.ui.Button(
+                label="دعوة البوت",
+                style=discord.ButtonStyle.link,
+                # بوت البرودكاست لا يحتاج صلاحيات سيرفر؛ منحه Administrator
+                # يجعل رابط الدعوة خطراً إذا تمت مشاركته خارج الإدارة.
+                url=f"https://discord.com/api/oauth2/authorize?client_id={bot_id}&permissions=0&scope=bot",
+            )
+            embed = discord.Embed(
+                title="تم تسجيل الدخول بنجاح",
+                color=discord.Color.teal(),
+            )
+            embed.add_field(name="اسم البوت", value=f"```{bot_tag}```", inline=False)
+            embed.add_field(name="ايدي البوت", value=f"```{bot_id}```", inline=False)
+            await interaction.followup.send(
+                embed=embed,
+                view=discord.ui.View().add_item(invite),
+                ephemeral=True,
+            )
+            await self._refresh_panel(interaction)
+        except Exception:
+            logger.exception("Broadcast token operation failed for guild %s", interaction.guild.id)
+            await interaction.followup.send(
+                "تعذر حفظ البوت. تأكد من إعداد BC_ENCRYPT_KEY وحاول مرة ثانية.",
+                ephemeral=True,
+            )
+
+    async def save_message(self, interaction: discord.Interaction, message: str):
+        if not await self._require_admin(interaction):
+            return
+        await interaction.response.defer(ephemeral=True)
+        await Storage.update_guild(
+            interaction.guild.id,
+            TOKEN_SECTION,
+            {"message": message},
+        )
+        await self._refresh_panel(interaction)
+        await interaction.followup.send("تم تحديد الرسالة بنجاح.", ephemeral=True)
+
+    async def start_from_interaction(
+        self, interaction: discord.Interaction, audience: str
+    ):
+        if not await self._require_admin(interaction):
+            return
+        await interaction.response.defer()
+        config = await self._config(interaction.guild.id)
+        message = config.get("message")
+        if not message:
+            await interaction.followup.send("لم يتم تحديد رسالة البرودكاست.")
+            return
+
+        tokens, member_ids, notice = await self._prepare_broadcast(
+            interaction.guild, audience
+        )
+        if tokens is None:
+            # _prepare_broadcast نظّف الـlock بنفسه عند الفشل
+            await interaction.followup.send(notice)
+            return
+
+        total = len(member_ids)
+        status_message = await interaction.followup.send(
+            embed=_broadcast_embed(
+                "جاري تجهيز البرودكاست",
+                total,
+                0,
+                0,
+                discord.Color.teal(),
+            ),
+            content=notice,
+            view=BroadcastStopView(self, interaction.guild.id),
+            wait=True,
+        )
+        started = await self._launch_broadcast(
+            interaction.guild,
+            status_message,
+            tokens,
+            member_ids,
+            message,
+        )
+        if not started:
+            # نظف أي lock عالق
+            self._active_broadcasts.pop(interaction.guild.id, None)
+            await status_message.edit(
+                content="ما تقدر تبدأ برودكاست ثاني إلا لما يخلص اللي شغال حالياً.",
+                embed=None,
+                view=None,
+            )
+
+    async def _start_from_channel(
+        self,
+        guild: discord.Guild,
+        channel: discord.abc.Messageable,
+        audience: str,
+        message: str,
+    ):
+        """مسار الأوامر النصية !bc و !obc."""
+        tokens, member_ids, notice = await self._prepare_broadcast(guild, audience)
+        if tokens is None:
+            await channel.send(notice)
+            return
+
+        total = len(member_ids)
+        status_message = await channel.send(
+            embed=_broadcast_embed(
+                "جاري تجهيز البرودكاست",
+                total,
+                0,
+                0,
+                discord.Color.teal(),
+            ),
+            content=notice,
+            view=BroadcastStopView(self, guild.id),
+        )
+        started = await self._launch_broadcast(
+            guild,
+            status_message,
+            tokens,
+            member_ids,
+            message,
+        )
+        if not started:
+            self._active_broadcasts.pop(guild.id, None)
+            await status_message.edit(
+                content="ما تقدر تبدأ برودكاست ثاني إلا لما يخلص اللي شغال حالياً.",
+                embed=None,
+                view=None,
+            )
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or not message.guild:
+            return
+        content = message.content.strip()
+        if not (content.startswith("!bc") or content.startswith("!obc")):
+            return
+        command, _, broadcast_message = content.partition(" ")
+        if command not in {"!bc", "!obc"}:
+            return
+        config = await self._config(message.guild.id)
+        if not message.author.guild_permissions.administrator:
+            await message.reply("ليس لديك صلاحية Administrator لاستخدام البرودكاست.")
+            return
+        whitelist_role_id = config.get("whitelist_role_id")
+        if whitelist_role_id and not any(
+            role.id == whitelist_role_id for role in message.author.roles
+        ):
+            await message.reply(
+                "حتى لو معك Administrator، لازم تكون معك رتبة whitelist الخاصة بالبرودكاست."
+            )
+            return
+        broadcast_message = broadcast_message.strip()
+        if not broadcast_message:
+            await message.reply("يرجى كتابة رسالة بعد الأمر.")
+            return
+        await self._start_from_channel(
+            message.guild,
+            message.channel,
+            "online" if command == "!obc" else "all",
+            broadcast_message,
+        )
+
+    @app_commands.command(
+        name="send-broadcast-panel",
+        description="ارسال بانل التحكم في البرودكاست",
+    )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def send_panel(self, interaction: discord.Interaction):
+        # رد فوري حتى ما يعلق "thinking"
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        try:
+            if not await self._require_broadcast_access(interaction):
+                return
+            config = await self._config(interaction.guild.id)
+            # حذف اللوحة القديمة بالخلفية — ما نوقف الإرسال عليه
+            old_message_id = config.get("message_id")
+            old_channel_id = config.get("channel_id")
+
+            tokens = _token_records(config.get("tokens", []))
+            text = (config.get("message") or "لم يتم تحديد رسالة")[:1000]
+            total, online, offline = await _guild_presence_counts(interaction.guild)
+            embed = discord.Embed(
+                title="📡 لوحة البرودكاست",
+                description="يمكنك التحكم في البوت عن طريق الأزرار",
+                color=discord.Color.teal(),
+            )
+            embed.add_field(
+                name="عدد البوتات المسجلة حاليا",
+                value=f"**```{len(tokens)} من البوتات```**",
+                inline=False,
+            )
+            embed.add_field(
+                name="رسالة البرودكاست الحالية",
+                value=f"**```{text}```**",
+                inline=False,
+            )
+            try:
+                _spd = float(config.get("send_delay", SEND_DELAY_SECONDS))
+            except Exception:
+                _spd = SEND_DELAY_SECONDS
+            _spd = max(0.1, min(1.0, _spd))
+            embed.add_field(name="⚡ السرعة", value=f"**`{_spd}s`**", inline=True)
+            embed.add_field(name="👥 الأعضاء", value=f"**`{total}`**", inline=True)
+            embed.add_field(name="🟢 أونلاين", value=f"**`{online}`**", inline=True)
+            embed.add_field(name="⚫ أوفلاين", value=f"**`{offline}`**", inline=True)
+            embed.set_footer(text="الأرقام = نفس قائمة البرود (بدون بوتات) · أونلاين = اللي ينرسل لهم")
+            panel_message = await interaction.followup.send(
+                embed=embed,
+                view=BroadcastPanelView(self),
+                wait=True,
+            )
+            await Storage.update_guild(
+                interaction.guild.id,
+                TOKEN_SECTION,
+                {
+                    "message_id": panel_message.id,
+                    "channel_id": interaction.channel.id,
+                },
+            )
+            # محاولة حذف القديمة بعد الإرسال
+            if old_message_id and old_channel_id and (
+                old_message_id != panel_message.id
+                or old_channel_id != interaction.channel.id
+            ):
+                old_channel = interaction.guild.get_channel(int(old_channel_id))
+                if old_channel is not None:
+                    try:
+                        old_message = await asyncio.wait_for(
+                            old_channel.fetch_message(int(old_message_id)),
+                            timeout=5,
+                        )
+                        await old_message.delete()
+                    except Exception:
+                        pass
+        except Exception as e:
+            logger.exception("send-broadcast-panel failed")
+            try:
+                await interaction.followup.send(
+                    f"❌ فشل إرسال البانل: `{type(e).__name__}: {e}`",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+
+    @app_commands.command(
+        name="whitelist-borad",
+        description="تحديد رتبة إضافية مطلوبة لاستخدام البرودكاست",
+    )
+    @app_commands.describe(
+        role="الرتبة التي يجب أن يملكها مستخدم البرودكاست؛ اتركها فارغة لإلغاء التقييد"
+    )
+    @app_commands.guild_only()
+    async def whitelist_borad(
+        self,
+        interaction: discord.Interaction,
+        role: discord.Role = None,
+    ):
+        """
+        تغيير سياسة الوصول محصور بمالك السيرفر أو صاحب أعلى رتبة حقيقية بالسيرفر.
+
+        هذا يمنع أي Administrator عادي من إعطاء نفسه صلاحية البرودكاست،
+        كما نرفض الرتب التي لا يستطيع البوت التعامل معها حسب Discord hierarchy.
+        """
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "هذا الأمر يعمل داخل السيرفر فقط.", ephemeral=True
+            )
+            return
+
+        if not _can_manage_broadcast_whitelist(interaction.user):
+            await interaction.response.send_message(
+                "هذا الأمر مخصص لمالك السيرفر أو لصاحب أعلى رتبة بالسيرفر فقط، "
+                "حتى لو كنت Administrator.",
+                ephemeral=True,
+            )
+            return
+
+        if role is not None:
+            bot_member = guild.me
+            if bot_member is None:
+                await interaction.response.send_message(
+                    "تعذر معرفة رتبة البوت حالياً، حاول مرة ثانية.",
+                    ephemeral=True,
+                )
+                return
+            if role.is_default() or role.managed:
+                await interaction.response.send_message(
+                    "لا يمكن اختيار رتبة @everyone أو رتبة مرتبطة ببوت/تكامل.",
+                    ephemeral=True,
+                )
+                return
+            if role.position >= bot_member.top_role.position:
+                await interaction.response.send_message(
+                    "لا يمكن استخدام هذه الرتبة: يجب أن تكون رتبة البوت أعلى منها.",
+                    ephemeral=True,
+                )
+                return
+
+        await Storage.update_guild(
+            guild.id,
+            TOKEN_SECTION,
+            {"whitelist_role_id": role.id if role else None},
+        )
+        if role is None:
+            message = "تم إلغاء رتبة whitelist. سيعود الاستخدام لمشرفي Administrator."
+        else:
+            message = (
+                f"تم ضبط رتبة whitelist على {role.mention}.\n"
+                "يجب أن يملك المستخدم Administrator وهذه الرتبة معاً."
+            )
+        await interaction.response.send_message(message, ephemeral=True)
+
+    @app_commands.command(
+        name="broadcast-bots",
+        description="عرض بوتات البرودكاست وحالتها بدون إظهار التوكنات",
+    )
+    @app_commands.guild_only()
+    async def broadcast_bots(self, interaction: discord.Interaction):
+        if interaction.guild.owner_id != interaction.user.id:
+            await interaction.response.send_message(
+                "هذا الأمر مخصص لمالك السيرفر فقط.", ephemeral=True
+            )
+            return
+
+        config = await self._config(interaction.guild.id)
+        records = _token_records(config.get("tokens", []))
+        if not records:
+            await interaction.response.send_message(
+                "ما في بوتات برودكاست مسجلة حالياً.", ephemeral=True
+            )
+            return
+
+        embed = discord.Embed(
+            title="🤖 بوتات البرودكاست",
+            description="الحذف يتم باستخدام المعرّف فقط. التوكنات لا تظهر هنا.",
+            color=discord.Color.teal(),
+        )
+        for record in records[:25]:
+            status = {
+                "valid": "✅ صالح",
+                "disabled": "⛔ معطّل",
+                "error": "⚠️ خطأ مؤقت",
+                "pending": "⏳ يحتاج فحص",
+            }.get(record.get("status"), "❔ غير معروف")
+            value = (
+                f"المعرّف: `{record.get('id', '—')}`\n"
+                f"Bot ID: `{record.get('bot_id') or '—'}`\n"
+                f"الحالة: {status}"
+            )
+            if record.get("last_checked_at"):
+                value += f"\nآخر فحص: `{record['last_checked_at']}`"
+            embed.add_field(
+                name=record.get("name") or "بوت بدون اسم",
+                value=value,
+                inline=False,
+            )
+        if len(records) > 25:
+            embed.set_footer(text=f"يتم عرض أول 25 من أصل {len(records)} بوت")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="remove-token",
+        description="إزالة بوت برودكاست باستخدام المعرّف، بدون كتابة التوكن",
+    )
+    @app_commands.guild_only()
+    @app_commands.describe(bot_id="المعرّف الظاهر في أمر /broadcast-bots")
+    async def remove_token(self, interaction: discord.Interaction, bot_id: str):
+        if not await self._require_manage_bots(interaction):
+            return
+        config = await self._config(interaction.guild.id)
+        records = _token_records(config.get("tokens", []))
+        remaining = [record for record in records if record.get("id") != bot_id.strip()]
+        if len(remaining) == len(records):
+            await interaction.response.send_message(
+                "ما لقيت بوت بهذا المعرّف. استخدم `/broadcast-bots` أولاً.",
+                ephemeral=True,
+            )
+            return
+        await Storage.update_guild(
+            interaction.guild.id, TOKEN_SECTION, {"tokens": remaining}
+        )
+        await interaction.response.send_message(
+            "تم إزالة بوت البرودكاست بنجاح، بدون إظهار التوكن.",
+            ephemeral=True,
+        )
+        await self._refresh_panel(interaction)
+
+    @app_commands.command(
+        name="remove-all-tokens", description="إزالة جميع بوتات البرودكاست"
+    )
+    @app_commands.guild_only()
+    async def remove_all_tokens(self, interaction: discord.Interaction):
+        if not await self._require_manage_bots(interaction):
+            return
+        await Storage.update_guild(interaction.guild.id, TOKEN_SECTION, {"tokens": []})
+        await interaction.response.send_message(
+            "تم إزالة جميع التوكنات من السيرفر بنجاح.", ephemeral=True
+        )
+        await self._refresh_panel(interaction)
+
+
+
+    @app_commands.command(
+        name="edit-speed-broad",
+        description="تعديل سرعة البرودكاست (التأخير بين كل رسالة من 0.1 إلى 1 ثانية)",
+    )
+    @app_commands.describe(seconds="التأخير بالثواني بين كل إرسال (0.1 – 1.0)")
+    @app_commands.guild_only()
+    async def edit_speed_broad(self, interaction: discord.Interaction, seconds: float):
+        if not await self._require_admin(interaction):
+            return
+        try:
+            delay = float(seconds)
+        except Exception:
+            await interaction.response.send_message("❌ أدخل رقم صحيح.", ephemeral=True)
+            return
+        delay = max(0.1, min(1.0, round(delay, 2)))
+        await Storage.update_guild(
+            interaction.guild.id,
+            TOKEN_SECTION,
+            {"send_delay": delay},
+        )
+        # تقريبي: رسائل بالدقيقة لكل توكن
+        per_min = int(60 / delay) if delay > 0 else 0
+        await interaction.response.send_message(
+            f"✅ تم ضبط سرعة البرودكاست إلى **{delay}s** بين كل رسالة."
+            f"{chr(10)}≈ **{per_min}** إرسال/دقيقة لكل توكن (تقريبي)."
+            f"{chr(10)}الأقل = أسرع، والأعلى = أأمن من التقييد.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="refresh-broad",
+        description="تحديث عدد الأعضاء والأونلاين والأوفلاين على لوحة البرودكاست",
+    )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(manage_guild=True)
+    async def refresh_broad(self, interaction: discord.Interaction):
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
+        try:
+            guild = interaction.guild
+            if guild is None:
+                await interaction.followup.send("الأمر داخل سيرفر فقط.", ephemeral=True)
+                return
+            total, online, offline = await _guild_presence_counts(guild, force=True)
+            try:
+                await asyncio.wait_for(self._refresh_panel(interaction), timeout=10)
+            except Exception as e:
+                logger.warning("refresh panel: %s", e)
+            text = (
+                f"✅ تم التحديث"
+                f"{chr(10)}👥 الأعضاء: **{total}**"
+                f"{chr(10)}🟢 أونلاين: **{online}**"
+                f"{chr(10)}⚫ أوفلاين: **{offline}**"
+            )
+            st = _presence_stats.get(guild.id)
+            if st:
+                text += (
+                    f"{chr(10)}{chr(10)}🔧 تشخيص آخر جلب:"
+                    f"{chr(10)}• chunk نجح: **{'نعم' if st['chunk_ok'] else 'لا (انتهت المهلة/فشل)'}**"
+                    f"{chr(10)}• أعضاء رجعوا من الجلب: **{st['fetched']}** من {guild.member_count}"
+                    f"{chr(10)}• أونلاين من الجلب: **{st['chunk_online']}**"
+                    f"{chr(10)}• أونلاين من الذاكرة الحيّة: **{st['memory_online']}**"
+                    f"{chr(10)}• بوتات أونلاين (غير محسوبة): **{st['bots_online']}**"
+                    f"{chr(10)}• مدة الجلب: **{st['seconds']}ث**"
+                )
+            await interaction.followup.send(text, ephemeral=True)
+        except Exception as e:
+            logger.exception("refresh-broad failed")
+            try:
+                await interaction.followup.send(
+                    f"❌ فشل التحديث: `{type(e).__name__}: {e}`",
+                    ephemeral=True,
+                )
+            except Exception:
+                pass
+
+
+    @app_commands.command(
+        name="clear-broadcast-lock",
+        description="إلغاء قفل البرود العالق عشان تقدر تبدأ حملة جديدة فوراً",
+    )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def clear_broadcast_lock(self, interaction: discord.Interaction):
+        gid = interaction.guild.id
+        job = self._active_broadcasts.pop(gid, None)
+        if job:
+            try:
+                job["stop_event"].set()
+            except Exception:
+                pass
+            task = job.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+        try:
+            await Storage.update_guild(
+                gid, TOKEN_SECTION, {"campaign": {"status": "stopped"}}
+            )
+        except Exception:
+            pass
+        await interaction.response.send_message(
+            "✅ تم فك قفل البرود. تقدر تبدأ حملة جديدة الآن.",
+            ephemeral=True,
+        )
+
+
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(BroadcastSystem(bot))
