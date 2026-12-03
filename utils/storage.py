@@ -932,22 +932,37 @@ class Storage:
     @staticmethod
     async def update_embed_option(
         guild_id: int, panel_id: str, label: str, updates: dict
-    ) -> bool:
+    ) -> str:
+        """يرجع 'ok' | 'not_found' | 'duplicate'."""
         async with _lock:
             data = _read()
             gid = str(guild_id)
             panels = data.get(gid, {}).get("embed_panels", {})
             if panel_id not in panels:
-                return False
+                return "not_found"
             options = panels[panel_id].get("options", [])
+            target = None
             for opt in options:
                 if opt.get("label") == label:
-                    for key in ("title", "text", "image_url", "color"):
-                        if key in updates:
-                            opt[key] = updates[key]
-                    _write(data)
-                    return True
-            return False
+                    target = opt
+                    break
+            if target is None:
+                return "not_found"
+            new_label = updates.get("label")
+            if new_label is not None:
+                new_label = str(new_label).strip()[:25]
+                if not new_label:
+                    return "not_found"
+                if new_label != label and any(
+                    o.get("label") == new_label for o in options
+                ):
+                    return "duplicate"
+                target["label"] = new_label
+            for key in ("title", "text", "image_url", "color"):
+                if key in updates:
+                    target[key] = updates[key]
+            _write(data)
+            return "ok"
 
     @staticmethod
     async def iter_all_panels():

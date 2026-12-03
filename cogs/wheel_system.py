@@ -15,20 +15,20 @@ SECTION = "wheel"
 
 PRIZES = {
     "normal": [
-        {"prize": " بيرم روكت ", "chance": 20},
-        {"prize": "بيرم سين", "chance": 20},
-        {"prize": "بيرم بليد", "chance": 20},
-        {"prize": "10 rob", "chance": 0.1},
-        {"prize": "12 rob", "chance": 0.00001},
+        {"prize": "200k", "chance": 50},
+        {"prize": "500k", "chance": 20},
+        {"prize": "750k", "chance": 1},
+        {"prize": "1M", "chance": 0.1},
+        {"prize": "10m", "chance": 0.00001},
     ],
     "super": [
-        {"prize": "بيرم بليد", "chance": 20},
-        {"prize": "بيرم سبرنغ", "chance": 20},
-        {"prize": "بيرم سموك", "chance": 2},
-        {"prize": "16 rob", "chance": 1},
-        {"prize": "20 rob", "chance": 0.00001},
-        {"prize": "40 rob", "chance": 0.00001},
-        {"prize": "30 rob", "chance": 0.00001},
+        {"prize": "200k", "chance": 50},
+        {"prize": "300k", "chance": 30},
+        {"prize": "400k", "chance": 7},
+        {"prize": "10m", "chance": 0.01},
+        {"prize": "8m", "chance": 0.00001},
+        {"prize": "2m", "chance": 0.00001},
+        {"prize": "5m", "chance": 0.00001},
     ],
 }
 
@@ -160,6 +160,10 @@ class WheelSystem(commands.Cog):
         if not inviter_id or inviter_id == member.id:
             return
 
+        # إيقاف نقاط الدعوات للعجلة (stop-invite-spin)
+        if section.get("invite_points_paused"):
+            return
+
         pts = await self._get_points(guild.id, inviter_id)
         await self._set_points(guild.id, inviter_id, pts + 1)
 
@@ -259,6 +263,39 @@ class WheelSystem(commands.Cog):
         await Storage.update_guild(interaction.guild.id, SECTION, {"points": {}})
         await interaction.response.send_message("✅ تم تصفير كل النقاط.", ephemeral=True)
 
+    @app_commands.command(
+        name="stop-invite-spin",
+        description="إيقاف إعطاء نقاط العجلة عند جلب عضو بدعوة",
+    )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def stop_invite_spin(self, interaction: discord.Interaction):
+        await Storage.update_guild(
+            interaction.guild.id, SECTION, {"invite_points_paused": True}
+        )
+        await interaction.response.send_message(
+            "⏸️ تم إيقاف نقاط الدعوات للعجلة.\n"
+            "لو أحد جاب عضو، **ما راح يأخذ نقطة**.\n"
+            "للإرجاع: `/unstop-invite-spin`",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="unstop-invite-spin",
+        description="تشغيل إعطاء نقاط العجلة عند جلب عضو بدعوة",
+    )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def unstop_invite_spin(self, interaction: discord.Interaction):
+        await Storage.update_guild(
+            interaction.guild.id, SECTION, {"invite_points_paused": False}
+        )
+        await interaction.response.send_message(
+            "▶️ تم تشغيل نقاط الدعوات للعجلة من جديد.\n"
+            "أي عضو ينضم عبر دعوة راح يعطي نقطة للجالب.",
+            ephemeral=True,
+        )
+
     @app_commands.command(name="points", description="عرض نقاطك أو نقاط عضو")
     @app_commands.describe(user="عضو (اختياري)")
     @app_commands.guild_only()
@@ -324,6 +361,8 @@ class WheelSystem(commands.Cog):
     @reset_points.error
     @reset_all_points.error
     @wheel_panel.error
+    @stop_invite_spin.error
+    @unstop_invite_spin.error
     async def _err(self, interaction: discord.Interaction, error):
         if isinstance(error, app_commands.MissingPermissions):
             return

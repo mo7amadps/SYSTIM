@@ -1980,6 +1980,48 @@ async def embed_option_remove(
     return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=تم حذف الخيار", status_code=303)
 
 
+@app.post("/guild/{guild_id}/embed-option-update")
+async def embed_option_update(
+    request: Request,
+    guild_id: str,
+    panel_id: str = Form(""),
+    old_label: str = Form(""),
+    label: str = Form(""),
+    title: str = Form(""),
+    text: str = Form(""),
+    image_url: str = Form(""),
+    color: str = Form("#5865F2"),
+):
+    redir = _require_auth(request)
+    if redir:
+        return redir
+    if not storage_ref:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=التخزين غير جاهز", status_code=303)
+    new_label = (label or "").strip()[:25]
+    if not new_label:
+        return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=اسم الخيار مطلوب", status_code=303)
+    result = await storage_ref.update_embed_option(
+        int(guild_id),
+        panel_id.strip(),
+        old_label.strip(),
+        {
+            "label": new_label,
+            "title": (title or new_label)[:256],
+            "text": (text or "")[:4000],
+            "image_url": (image_url or "").strip() or None,
+            "color": _parse_hex_color(color),
+        },
+    )
+    msgs = {
+        "ok": "تم حفظ تعديل الخيار",
+        "not_found": "الخيار غير موجود",
+        "duplicate": "فيه خيار بنفس الاسم",
+    }
+    return RedirectResponse(
+        f"/guild/{guild_id}?tab=embed&ok={msgs.get(result, result)}", status_code=303
+    )
+
+
 @app.post("/guild/{guild_id}/embed-publish")
 async def embed_publish(
     request: Request,

@@ -372,18 +372,48 @@ def build_systems_html(guild, guild_id: str, conf: dict, role_picker, channel_pi
             oc = o.get("color") or ""
             if isinstance(oc, int):
                 oc = f"#{oc:06x}"
+            img_html = ""
+            if o.get("image_url"):
+                img_html = (
+                    '<img src="'
+                    + _esc(o.get("image_url"))
+                    + '" style="max-width:100%;max-height:120px;border-radius:10px;margin:6px 0"/>'
+                )
+            opt_label = o.get("label") or ""
+            opt_title = o.get("title") or ""
+            opt_text = o.get("text") or ""
+            opt_img = o.get("image_url") or ""
+            opt_color = oc or color_hex or "#5865F2"
             opts_rows.append(
-                f'<div class="card" style="padding:14px;margin:10px 0;border-right:4px solid {_esc(oc or color_hex)}">'
-                f'<div class="kv"><span>الخيار بالقائمة</span><b>{_esc(o.get("label"))}</b></div>'
-                f'<div class="kv"><span>عنوان الرد</span><b>{_esc(o.get("title") or "—")}</b></div>'
-                f'<p class="muted" style="margin:6px 0;white-space:pre-wrap">{_esc((o.get("text") or "")[:200])}</p>'
-                f'{("<img src=\"" + _esc(o.get("image_url")) + "\" style=\"max-width:100%;max-height:120px;border-radius:10px;margin:6px 0\"/>") if o.get("image_url") else ""}'
+                f'<div class="card" style="padding:14px;margin:10px 0;border-right:4px solid {_esc(opt_color)}">'
+                f'<div class="kv"><span>الخيار بالقائمة</span><b>{_esc(opt_label)}</b></div>'
+                f'<div class="kv"><span>عنوان الرد</span><b>{_esc(opt_title or "—")}</b></div>'
+                f'<p class="muted" style="margin:6px 0;white-space:pre-wrap">{_esc(opt_text[:200])}</p>'
+                f"{img_html}"
+                f'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
                 f'<form method="post" action="/guild/{guild_id}/embed-option-remove" style="display:inline" '
-                f'onsubmit="return confirm(\'حذف الخيار؟\');">'
+                f"onsubmit=\"return confirm('حذف الخيار؟');\">"
                 f'<input type="hidden" name="panel_id" value="{_esc(pid)}"/>'
-                f'<input type="hidden" name="label" value="{_esc(o.get("label"))}"/>'
+                f'<input type="hidden" name="label" value="{_esc(opt_label)}"/>'
                 f'<button type="submit" class="btn-mini" style="color:var(--danger)">حذف الخيار</button></form>'
-                f'</div>'
+                f"</div>"
+                f'<details style="margin-top:10px"><summary style="cursor:pointer;font-weight:600;color:var(--primary)">✏️ تعديل الخيار</summary>'
+                f'<form method="post" action="/guild/{guild_id}/embed-option-update" class="form manage-form" style="margin-top:10px">'
+                f'<input type="hidden" name="panel_id" value="{_esc(pid)}"/>'
+                f'<input type="hidden" name="old_label" value="{_esc(opt_label)}"/>'
+                f'<div class="field"><label>اسم الخيار بالقائمة (≤25 حرف)</label>'
+                f'<input type="text" name="label" value="{_esc(opt_label)}" required maxlength="25"/></div>'
+                f'<div class="field"><label>عنوان رسالة الرد</label>'
+                f'<input type="text" name="title" value="{_esc(opt_title)}" required maxlength="256"/></div>'
+                f'<div class="field"><label>نص الرد</label>'
+                f'<textarea name="text" rows="4" maxlength="4000" required style="width:100%;background:rgba(0,0,0,.25);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;color:var(--text);font-family:inherit">{_esc(opt_text)}</textarea></div>'
+                f'<div class="field"><label>رابط صورة الرد</label>'
+                f'<input type="url" name="image_url" value="{_esc(opt_img)}" placeholder="https://..."/></div>'
+                f'<div class="field"><label>لون رد الخيار</label>'
+                f'<input type="color" value="{_esc(opt_color)}" onchange="this.form.color.value=this.value" style="width:48px;height:36px;border:none;background:transparent;vertical-align:middle"/>'
+                f'<input type="text" name="color" value="{_esc(opt_color)}" maxlength="7" style="width:110px;margin-inline-start:8px"/></div>'
+                f'<button type="submit" class="btn primary">حفظ تعديل الخيار</button></form></details>'
+                f"</div>"
             )
         opts_html = "".join(opts_rows) or '<p class="muted">لا خيارات بعد — أضف من النموذج تحت</p>'
 
