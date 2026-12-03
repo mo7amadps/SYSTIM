@@ -20,8 +20,8 @@ from utils.checks import is_owner
 
 SEND_DELAY_SECONDS = 0.2
 PROGRESS_INTERVAL_SECONDS = 2.0  # تحديث رسالة العداد كل ثانيتين (مو بعد كل إرسال)
-PRESENCE_CACHE_SECONDS = 60          # كان 20 — زدناه عشان ما نعيد chunk كل شوي
-PRESENCE_FORCE_MIN_AGE = 45          # ما نعمل force إلا إذا الكاش أقدم من هالقيمة
+PRESENCE_REFRESH_INTERVAL = 20       # كل كم ثانية نحدّث كاش الأونلاين بالخلفية (القفل يمنع التداخل)
+PRESENCE_STALE_SECONDS = 120         # كاش أقدم من هيك = نطلق تحديث إضافي بالخلفية (احتياط)
 MAX_SEND_ATTEMPTS = 3                # محاولات للأخطاء المؤقتة (timeout / 5xx)
 SLOW_DM_BACKOFF_SECONDS = 20         # لما ديسكورد يقول "opening DMs too fast"
 SLOW_DM_MAX_HITS = 5                 # بعدها نوقف هالتوكن ونوزع شغله على الباقي
@@ -209,22 +209,25 @@ def _online_from_memory(guild: discord.Guild) -> set[int]:
     return online
 
 
-async def _refresh_presence_cache(guild: discord.Guild) -> None:
-    """يحدّث كاش الأونلاين في الخلفية (ما بنستناه وقت بدء البرود)."""
+async def _refresh_presence_cache(guild: discord.Guild, wait: bool = False) -> None:
+    """
+    يحدّث كاش الأونلاين (الخلفية). القفل يمنع تداخل تحديثين لنفس السيرفر.
+    wait=False: إذا في تحديث شغال نطلع فوراً. wait=True: نستنى دورنا (للتحديث اليدوي).
+    الكاش يُستبدل بالنتيجة الجديدة كاملة (مو دمج) عشان اللي صار أوفلاين يطلع.
+    """
     lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
-    if lock.locked():
+    if lock.locked() and not wait:
         return
     async with lock:
-        cached = _presence_cache.get(guild.id)
-        if cached and time.monotonic() - cached[0] < PRESENCE_FORCE_MIN_AGE:
-            return
         try:
             await _ensure_members_cached(guild)
             member_count = int(getattr(guild, "member_count", 0) or 0)
             timeout = 45 if member_count > 5000 else 25
             online: set[int] = set()
+            chunk_ok = False
             try:
                 fetched = await _request_presence_chunk(guild, timeout)
+                chunk_ok = True
                 for member in fetched or []:
                     if not member.bot and _member_is_online(member):
                         online.add(member.id)
@@ -237,7 +240,10 @@ async def _refresh_presence_cache(guild: discord.Guild) -> None:
             for member in guild.members:
                 if not member.bot and _member_is_online(member):
                     online.add(member.id)
-            if online:
+            if online and chunk_ok:
+                _presence_cache[guild.id] = (time.monotonic(), online)
+            elif online and guild.id not in _presence_cache:
+                # فشل chunk وما في كاش سابق: نخزّن اللي بالذاكرة أحسن من لا شيء
                 _presence_cache[guild.id] = (time.monotonic(), online)
         except Exception:
             logger.exception("background presence refresh failed for guild %s", guild.id)
@@ -245,52 +251,61 @@ async def _refresh_presence_cache(guild: discord.Guild) -> None:
 
 async def _online_member_ids(guild: discord.Guild, force: bool = False) -> set[int]:
     """
-    ids الأونلاين فوراً من الذاكرة.
-    ما نعلّق بدء البرود على chunk من ديسكورد — التحديث يصير بالخلفية.
-    إذا القائمة فاضية (أول تشغيل مثلاً) نعمل تحديث سريع بمهلة قصيرة مرة واحدة.
+    ids الأونلاين فوراً من آخر كاش جاهز (يُحدَّث كل PRESENCE_REFRESH_INTERVAL ثانية بالخلفية).
+    - زر البرود/اللوحة: ما ننتظر أي طلب لـ Discord.
+    - force=True (أمر التحديث اليدوي فقط): ننتظر تحديث جديد.
+    - الكاش فاضي (أول تشغيل): نبدأ فوراً بما في الذاكرة ونطلق تحديث بالخلفية؛
+      فقط إذا الذاكرة نفسها فاضية نعمل جلب سريع بمهلة قصيرة.
     """
+    if force:
+        try:
+            await asyncio.wait_for(
+                _refresh_presence_cache(guild, wait=True), timeout=60
+            )
+        except Exception:
+            logger.warning("forced presence refresh failed for guild %s", guild.id)
+        return _online_from_memory(guild)
+
     online = _online_from_memory(guild)
     cached = _presence_cache.get(guild.id)
 
-    # لو فاضية تماماً → تحديث سريع مرة واحدة بمهلة قصيرة عشان ما نرجع "ما في أونلاين" غلط
-    if not online:
-        lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
-        if not lock.locked():
-            async with lock:
-                online = _online_from_memory(guild)
-                if not online:
-                    try:
-                        await _ensure_members_cached(guild)
-                        fetched = await asyncio.wait_for(
-                            _request_presence_chunk(guild, 12),
-                            timeout=15,
-                        )
-                        for member in fetched or []:
-                            if not member.bot and _member_is_online(member):
-                                online.add(member.id)
-                        for member in guild.members:
-                            if not member.bot and _member_is_online(member):
-                                online.add(member.id)
-                        if online:
-                            _presence_cache[guild.id] = (time.monotonic(), online)
-                    except Exception:
-                        logger.warning(
-                            "quick presence fetch failed for guild %s",
-                            guild.id,
-                            exc_info=True,
-                        )
-                        online = _online_from_memory(guild)
+    if online:
+        if cached is None or time.monotonic() - cached[0] >= PRESENCE_STALE_SECONDS:
+            _spawn_presence_refresh(guild)
         return online
 
-    # في أونلاين بالذاكرة → نرجعه فوراً ونحدّث الكاش بالخلفية
-    need_refresh = force or (not cached) or (
-        time.monotonic() - cached[0] >= PRESENCE_CACHE_SECONDS
-    )
-    if need_refresh:
-        asyncio.create_task(_refresh_presence_cache(guild))
-    if not cached or time.monotonic() - cached[0] >= 5:
-        _presence_cache[guild.id] = (time.monotonic(), online)
+    # الذاكرة فاضية تماماً → جلب سريع مرة واحدة عشان ما نرجع "ما في أونلاين" غلط
+    lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
+    if not lock.locked():
+        async with lock:
+            try:
+                await _ensure_members_cached(guild)
+                fetched = await asyncio.wait_for(
+                    _request_presence_chunk(guild, 12), timeout=15
+                )
+                for member in fetched or []:
+                    if not member.bot and _member_is_online(member):
+                        online.add(member.id)
+                for member in guild.members:
+                    if not member.bot and _member_is_online(member):
+                        online.add(member.id)
+                if online:
+                    _presence_cache[guild.id] = (time.monotonic(), online)
+            except Exception:
+                logger.warning(
+                    "quick presence fetch failed for guild %s", guild.id, exc_info=True
+                )
+                online = _online_from_memory(guild)
     return online
+
+
+_refresh_tasks: set[asyncio.Task] = set()
+
+
+def _spawn_presence_refresh(guild: discord.Guild) -> None:
+    task = asyncio.create_task(_refresh_presence_cache(guild))
+    _refresh_tasks.add(task)
+    task.add_done_callback(_refresh_tasks.discard)
 
 
 async def _guild_presence_counts(
@@ -762,14 +777,43 @@ class BroadcastSystem(commands.Cog):
         # كل سيرفر يسمح بحملة واحدة فقط في نفس الوقت.
         self._active_broadcasts: dict[int, dict] = {}
         self._resume_started = False
+        self._presence_task: asyncio.Task | None = None
 
     async def cog_load(self):
         # الأزرار تبقى فعالة للبانلات القديمة بعد إعادة تشغيل البوت.
         self.bot.add_view(BroadcastPanelView(self))
 
+    async def cog_unload(self):
+        if self._presence_task and not self._presence_task.done():
+            self._presence_task.cancel()
+
+    async def _presence_loop(self):
+        """
+        كل PRESENCE_REFRESH_INTERVAL ثانية يحدّث كاش الأونلاين للسيرفرات اللي فيها
+        توكنات برود، عشان زر "أونلاين" يلاقي قائمة جاهزة ويبدأ فوراً.
+        القفل داخل _refresh_presence_cache يمنع تداخل التحديثات.
+        """
+        await self.bot.wait_until_ready()
+        while not self.bot.is_closed():
+            try:
+                for guild in list(self.bot.guilds):
+                    try:
+                        config = await self._config(guild.id)
+                    except Exception:
+                        continue
+                    if config.get("tokens"):
+                        _spawn_presence_refresh(guild)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("presence loop iteration failed")
+            await asyncio.sleep(PRESENCE_REFRESH_INTERVAL)
+
     @commands.Cog.listener()
     async def on_ready(self):
-        """يستأنف أي حملة كانت محفوظة بحالة running قبل Restart."""
+        """يشغّل حلقة تحديث الأونلاين + يستأنف أي حملة كانت running قبل Restart."""
+        if self._presence_task is None or self._presence_task.done():
+            self._presence_task = asyncio.create_task(self._presence_loop())
         if self._resume_started:
             return
         self._resume_started = True
