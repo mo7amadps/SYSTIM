@@ -170,7 +170,8 @@ class TicketControlView(discord.ui.View):
             await interaction.response.send_message("❌ هذا ليس شانل تذكرة!", ephemeral=True)
             return
         if not await self.cog._is_support(interaction, ticket):
-            await interaction.response.send_message("❌ ما عندك صلاحية الاستلام.", ephemeral=True)
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
             return
         if ticket.get("claimed_by"):
             await interaction.response.send_message(f"⚠️ مستلمة مسبقاً من <@{ticket['claimed_by']}>", ephemeral=True)
@@ -227,7 +228,8 @@ class TicketControlView(discord.ui.View):
             await interaction.response.send_message("❌ هذا ليس شانل تذكرة!", ephemeral=True)
             return
         if not await self.cog._can_staff(interaction, ticket):
-            await interaction.response.send_message("❌ ما عندك صلاحية.", ephemeral=True)
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
             return
         await interaction.response.send_modal(TicketAddUserModal(self.cog))
 
@@ -343,7 +345,8 @@ class TicketRatingView(discord.ui.View):
         is_owner = interaction.user.id == ticket.get("user_id")
         can_staff = await self.cog._can_staff(interaction, ticket)
         if not (is_owner or can_staff or interaction.user.id == interaction.guild.owner_id):
-            await interaction.response.send_message("❌ ما عندك صلاحية الإغلاق بدون تقييم.", ephemeral=True)
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
             return
         await interaction.response.edit_message(content="🔒 جاري إغلاق التذكرة بدون تقييم...", view=None)
         closer = interaction.guild.get_member(self.closer_id) if self.closer_id else interaction.user

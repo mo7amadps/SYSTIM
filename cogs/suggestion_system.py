@@ -171,9 +171,9 @@ class SuggestionVoteView(discord.ui.View):
     )
     async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self.cog._can_moderate(interaction):
-            await interaction.response.send_message(
-                "❌ ما عندك صلاحية مراجعة الاقتراحات.", ephemeral=True
-            )
+            # بدون صلاحية: صمت (defer حتى ما تطلع interaction failed)
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
             return
         sid, item = await self._get_item(interaction)
         if not item:
@@ -198,9 +198,8 @@ class SuggestionVoteView(discord.ui.View):
     )
     async def reject(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not await self.cog._can_moderate(interaction):
-            await interaction.response.send_message(
-                "❌ ما عندك صلاحية مراجعة الاقتراحات.", ephemeral=True
-            )
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
             return
         sid, item = await self._get_item(interaction)
         if not item:

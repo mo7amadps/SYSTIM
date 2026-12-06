@@ -100,7 +100,7 @@ class ComeSystem(commands.Cog):
             await respond("❌ نظام الاستدعاء مو مضبوط. استخدم `/set-up-come` أول.", ephemeral=True)
             return
         if not has_any_role(caller, role_ids) and not caller.guild_permissions.administrator:
-            await respond("❌ ما عندك صلاحية الاستدعاء.", ephemeral=True)
+            # بدون صلاحية: صمت تام متل أمر التايم
             return
         if target.bot:
             await respond("❌ ما تقدر تستدعي بوت.", ephemeral=True)
@@ -201,7 +201,7 @@ class ComeSystem(commands.Cog):
     @come_slash.error
     async def _err(self, interaction: discord.Interaction, error):
         if isinstance(error, app_commands.MissingPermissions):
-            await interaction.response.send_message("لازم صلاحية Administrator.", ephemeral=True)
+            # بدون صلاحية: صمت تام
             return
         if not interaction.response.is_done():
             await interaction.response.send_message(f"خطأ: {error}", ephemeral=True)

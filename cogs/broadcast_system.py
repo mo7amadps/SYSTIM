@@ -20,8 +20,9 @@ from utils.checks import is_owner
 
 SEND_DELAY_SECONDS = 0.2
 PROGRESS_INTERVAL_SECONDS = 2.0  # تحديث رسالة العداد كل ثانيتين (مو بعد كل إرسال)
-PRESENCE_REFRESH_INTERVAL = 20       # كل كم ثانية نحدّث كاش الأونلاين بالخلفية (القفل يمنع التداخل)
-PRESENCE_STALE_SECONDS = 120         # كاش أقدم من هيك = نطلق تحديث إضافي بالخلفية (احتياط)
+PRESENCE_BG_INTERVAL_SECONDS = 20    # تحديث كاش الأونلاين بالخلفية كل 20 ثانية
+PRESENCE_CACHE_SECONDS = 20          # يعتبر الكاش قديماً بعد 20 ثانية
+PRESENCE_FORCE_MIN_AGE = 12          # ما يتداخل تحديثين لنفس السيرفر
 MAX_SEND_ATTEMPTS = 3                # محاولات للأخطاء المؤقتة (timeout / 5xx)
 SLOW_DM_BACKOFF_SECONDS = 20         # لما ديسكورد يقول "opening DMs too fast"
 SLOW_DM_MAX_HITS = 5                 # بعدها نوقف هالتوكن ونوزع شغله على الباقي
@@ -141,7 +142,6 @@ _ONLINE_STATUSES = {
 }
 _presence_cache: dict[int, tuple[float, set[int]]] = {}
 _presence_locks: dict[int, asyncio.Lock] = {}
-_presence_stats: dict[int, dict] = {}   # تشخيص آخر تحديث لكل سيرفر
 
 
 def _member_is_online(member) -> bool:
@@ -159,38 +159,30 @@ def _member_is_online(member) -> bool:
 async def _request_presence_chunk(guild: discord.Guild, timeout: float):
     """
     يطلب أعضاء السيرفر من الـGateway مع presences=True.
-    يرجع (members, complete):
-      - complete=True إذا وصلت كل الدفعات.
-      - complete=False إذا انتهت المهلة؛ نرجّع اللي وصل لحد هلق (جزئي) بدل ما نرميه.
 
-    نسجّل الطلب بمفتاح فريد (nonce) مثل query_members بالمكتبة، عشان ما يصطدم
-    بأي طلب chunk قديم عالق على guild.id (كان يخلّي الجلب ينتظر طلب ما رح يكتمل).
+    guild.chunk() العادي يطلب الأعضاء بدون presences، والسيرفرات الكبيرة ما
+    ترسل حالة الجميع بالـGUILD_CREATE، فكان الأونلاين ينعد أقل من الحقيقي.
     """
-    from discord.state import ChunkRequest
-
     state = guild._state
-    ws = state._get_websocket(guild.id)
-    if ws is None:
-        raise RuntimeError("no websocket for guild")
+    original = state.chunker
 
-    try:  # discord.py الأحدث يمرّر shard_id، والأقدم لا
-        request = ChunkRequest(
-            guild.id, guild.shard_id, state.loop, state._get_guild, cache=False
+    async def chunker_with_presences(
+        guild_id, query="", limit=0, presences=False, *, nonce=None
+    ):
+        return await original(
+            guild_id, query=query, limit=limit, presences=True, nonce=nonce
         )
-    except TypeError:
-        request = ChunkRequest(guild.id, state.loop, state._get_guild, cache=False)
-    state._chunk_requests[request.nonce] = request
+
+    state.chunker = chunker_with_presences
     try:
-        await ws.request_chunks(
-            guild.id, query="", limit=0, presences=True, nonce=request.nonce
+        return await asyncio.wait_for(
+            state.chunk_guild(guild, cache=False), timeout=timeout
         )
-        try:
-            members = await asyncio.wait_for(request.wait(), timeout=timeout)
-            return list(members), True
-        except asyncio.TimeoutError:
-            return list(request.buffer), False
+    except BaseException:
+        state._chunk_requests.pop(guild.id, None)
+        raise
     finally:
-        state._chunk_requests.pop(request.nonce, None)
+        state.chunker = original
 
 
 async def _ensure_members_cached(guild: discord.Guild) -> None:
@@ -218,144 +210,97 @@ def _online_from_memory(guild: discord.Guild) -> set[int]:
     return online
 
 
-async def _refresh_presence_cache(guild: discord.Guild, wait: bool = False) -> None:
+async def _sync_presence_fetch(guild: discord.Guild, timeout: float) -> set[int]:
     """
-    يحدّث كاش الأونلاين (الخلفية). القفل يمنع تداخل تحديثين لنفس السيرفر.
-    wait=False: إذا في تحديث شغال نطلع فوراً. wait=True: نستنى دورنا (للتحديث اليدوي).
-    الكاش يُستبدل بالنتيجة الجديدة كاملة (مو دمج) عشان اللي صار أوفلاين يطلع.
+    يجلب الأونلاين من ديسكورد (presence chunk) ويدمج مع الذاكرة.
+    يرجع set حتى لو فشل جزئياً — ما بيرجع فاضي إلا إذا فعلاً ما في أحد.
     """
+    online = _online_from_memory(guild)
+    try:
+        await _ensure_members_cached(guild)
+        fetched = await asyncio.wait_for(
+            _request_presence_chunk(guild, timeout),
+            timeout=timeout + 3,
+        )
+        for member in fetched or []:
+            if not member.bot and _member_is_online(member):
+                online.add(member.id)
+    except Exception:
+        logger.warning(
+            "presence chunk failed for guild %s; using memory snapshot (%s ids)",
+            guild.id,
+            len(online),
+            exc_info=True,
+        )
+    for member in guild.members:
+        if not member.bot and _member_is_online(member):
+            online.add(member.id)
+    if online:
+        _presence_cache[guild.id] = (time.monotonic(), online)
+    return online
+
+
+async def _refresh_presence_cache(guild: discord.Guild) -> None:
+    """يحدّث كاش الأونلاين في الخلفية (لا يُستدعى من زر البرود)."""
     lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
-    if lock.locked() and not wait:
+    if lock.locked():
         return
     async with lock:
-        started = time.monotonic()
-        stat = {
-            "chunk_ok": False,
-            "fetched": 0,
-            "chunk_online": 0,
-            "memory_online": 0,
-            "bots_online": 0,
-            "final": 0,
-            "seconds": 0.0,
-            "at": time.time(),
-        }
+        cached = _presence_cache.get(guild.id)
+        if cached and time.monotonic() - cached[0] < PRESENCE_FORCE_MIN_AGE:
+            return
+        member_count = int(getattr(guild, "member_count", 0) or 0)
+        # سيرفرات كبيرة تاخذ وقت أطول؛ الخلفية تتحمل الانتظار
+        timeout = 35 if member_count > 5000 else 22
         try:
-            await _ensure_members_cached(guild)
-            member_count = int(getattr(guild, "member_count", 0) or 0)
-            timeout = 75 if member_count > 5000 else 30
-            online: set[int] = set()
-            chunk_ok = False
-            seen_ids: set[int] = set()
-            try:
-                fetched, chunk_ok = await _request_presence_chunk(guild, timeout)
-                stat["fetched"] = len(fetched)
-                for member in fetched:
-                    seen_ids.add(member.id)
-                    if not member.bot and _member_is_online(member):
-                        online.add(member.id)
-                stat["chunk_online"] = len(online)
-            except Exception:
-                logger.warning(
-                    "presence chunk failed for guild %s; keeping memory snapshot",
-                    guild.id,
-                    exc_info=True,
-                )
-            for member in guild.members:
-                if member.bot:
-                    if _member_is_online(member):
-                        stat["bots_online"] += 1
-                elif _member_is_online(member):
-                    online.add(member.id)
-            # جلب جزئي: اللي ما وصلت حالتهم نبقي حالتهم من الكاش السابق
-            if not chunk_ok and seen_ids:
-                previous = _presence_cache.get(guild.id)
-                if previous:
-                    online.update(i for i in previous[1] if i not in seen_ids)
-            stat.update(
-                chunk_ok=chunk_ok,
-                final=len(online),
-                seconds=round(time.monotonic() - started, 1),
-                at=time.time(),
-            )
-            stat["memory_online"] = sum(
-                1 for m in guild.members if not m.bot and _member_is_online(m)
-            )
-            _presence_stats[guild.id] = stat
-            logger.info("presence refresh guild=%s %s", guild.id, stat)
-            if online and (chunk_ok or stat["fetched"] > 0):
-                _presence_cache[guild.id] = (time.monotonic(), online)
-            elif online and guild.id not in _presence_cache:
-                # فشل chunk وما في كاش سابق: نخزّن اللي بالذاكرة أحسن من لا شيء
-                _presence_cache[guild.id] = (time.monotonic(), online)
+            await _sync_presence_fetch(guild, timeout)
         except Exception:
             logger.exception("background presence refresh failed for guild %s", guild.id)
 
 
 async def _online_member_ids(guild: discord.Guild, force: bool = False) -> set[int]:
     """
-    ids الأونلاين فوراً من آخر كاش جاهز (يُحدَّث كل PRESENCE_REFRESH_INTERVAL ثانية بالخلفية).
-    - زر البرود/اللوحة: ما ننتظر أي طلب لـ Discord.
-    - force=True (أمر التحديث اليدوي فقط): ننتظر تحديث جديد.
-    - الكاش فاضي (أول تشغيل): نبدأ فوراً بما في الذاكرة ونطلق تحديث بالخلفية؛
-      فقط إذا الذاكرة نفسها فاضية نعمل جلب سريع بمهلة قصيرة.
+    ids الأونلاين.
+    - force=False (افتراضي / زر البرود): من الكاش والذاكرة فوراً — بدون أي انتظار.
+    - force=True (أمر refresh-broad فقط): يجلب من ديسكورد الآن.
+    التحديث الدوري كل 20 ثانية يصير بمهمة خلفية منفصلة.
     """
-    if force:
-        try:
-            await asyncio.wait_for(
-                _refresh_presence_cache(guild, wait=True), timeout=100
-            )
-        except Exception:
-            logger.warning("forced presence refresh failed for guild %s", guild.id)
-        return _online_from_memory(guild)
-
     online = _online_from_memory(guild)
-    cached = _presence_cache.get(guild.id)
 
-    if online:
-        if cached is None or time.monotonic() - cached[0] >= PRESENCE_STALE_SECONDS:
-            _spawn_presence_refresh(guild)
-        return online
-
-    # الذاكرة فاضية تماماً → جلب سريع مرة واحدة عشان ما نرجع "ما في أونلاين" غلط
-    lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
-    if not lock.locked():
+    if force:
+        lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
-            try:
-                await _ensure_members_cached(guild)
-                fetched, _complete = await _request_presence_chunk(guild, 12)
-                for member in fetched:
-                    if not member.bot and _member_is_online(member):
-                        online.add(member.id)
-                for member in guild.members:
-                    if not member.bot and _member_is_online(member):
-                        online.add(member.id)
-                if online:
-                    _presence_cache[guild.id] = (time.monotonic(), online)
-            except Exception:
-                logger.warning(
-                    "quick presence fetch failed for guild %s", guild.id, exc_info=True
-                )
-                online = _online_from_memory(guild)
+            cached = _presence_cache.get(guild.id)
+            if cached and time.monotonic() - cached[0] < 10 and cached[1]:
+                return set(cached[1])
+            member_count = int(getattr(guild, "member_count", 0) or 0)
+            timeout = 28 if member_count > 5000 else 18
+            return await _sync_presence_fetch(guild, timeout)
+
+    # مسار فوري للبرود واللوحة — لا await على ديسكورد
     return online
-
-
-_refresh_tasks: set[asyncio.Task] = set()
-
-
-def _spawn_presence_refresh(guild: discord.Guild) -> None:
-    task = asyncio.create_task(_refresh_presence_cache(guild))
-    _refresh_tasks.add(task)
-    task.add_done_callback(_refresh_tasks.discard)
 
 
 async def _guild_presence_counts(
     guild: discord.Guild, force: bool = False
 ) -> tuple[int, int, int]:
-    """إجمالي · أونلاين · أوفلاين — نفس منطق قائمة البرود (بشر بدون بوتات)."""
+    """إجمالي · أونلاين · أوفلاين — بشر بدون بوتات."""
     online_ids = await _online_member_ids(guild, force=force)
     humans = [m for m in guild.members if not m.bot]
-    total = len(humans)
-    online = sum(1 for m in humans if m.id in online_ids)
+    # لو الكاش فيه أونلاين أكثر من اللي محملين محلياً، نعتمد الكاش للعدد
+    total = max(len(humans), len(online_ids))
+    # تقدير أفضل للإجمالي من member_count إذا متاح
+    mc = int(getattr(guild, "member_count", 0) or 0)
+    if mc > 0:
+        # نطرح تقريباً البوتات الظاهرة
+        bots = sum(1 for m in guild.members if m.bot)
+        approx_humans = max(0, mc - bots)
+        total = max(total, approx_humans)
+    online = len(online_ids) if online_ids else sum(
+        1 for m in humans if m.id in online_ids
+    )
+    # لو online_ids أصغر من تقاطع members، خذ الأكبر
+    online = max(online, sum(1 for m in humans if m.id in online_ids))
     return total, online, max(0, total - online)
 
 
@@ -818,60 +763,58 @@ class BroadcastSystem(commands.Cog):
         self._active_broadcasts: dict[int, dict] = {}
         self._resume_started = False
         self._presence_task: asyncio.Task | None = None
-        self._last_panel_counts: dict[int, tuple[int, int, int]] = {}
 
     async def cog_load(self):
         # الأزرار تبقى فعالة للبانلات القديمة بعد إعادة تشغيل البوت.
         self.bot.add_view(BroadcastPanelView(self))
+        # تحديث كاش الأونلاين كل 20 ثانية بالخلفية
+        if self._presence_task is None or self._presence_task.done():
+            self._presence_task = asyncio.create_task(self._presence_background_loop())
 
     async def cog_unload(self):
-        if self._presence_task and not self._presence_task.done():
+        if self._presence_task is not None and not self._presence_task.done():
             self._presence_task.cancel()
+            try:
+                await self._presence_task
+            except asyncio.CancelledError:
+                pass
+            self._presence_task = None
 
-    async def _presence_loop(self):
-        """
-        كل PRESENCE_REFRESH_INTERVAL ثانية يحدّث كاش الأونلاين للسيرفرات اللي فيها
-        توكنات برود، عشان زر "أونلاين" يلاقي قائمة جاهزة ويبدأ فوراً.
-        القفل داخل _refresh_presence_cache يمنع تداخل التحديثات.
-        """
+    async def _presence_background_loop(self) -> None:
+        """كل 20 ثانية: يحدّث كاش الأونلاين للسيرفرات اللي فيها توكنات برود."""
         await self.bot.wait_until_ready()
+        # أول تحديث بعد الإقلاع بثواني قليلة
+        await asyncio.sleep(5)
         while not self.bot.is_closed():
+            started = time.monotonic()
             try:
                 for guild in list(self.bot.guilds):
                     try:
                         config = await self._config(guild.id)
+                        if not config.get("tokens"):
+                            continue
+                        await _refresh_presence_cache(guild)
                     except Exception:
-                        continue
-                    if config.get("tokens"):
-                        task = asyncio.create_task(self._refresh_and_update_panel(guild))
-                        _refresh_tasks.add(task)
-                        task.add_done_callback(_refresh_tasks.discard)
+                        logger.exception(
+                            "presence bg refresh failed for guild %s", guild.id
+                        )
+                    # فاصل بسيط بين السيرفرات لو في أكثر من واحد
+                    await asyncio.sleep(0.5)
+            except Exception:
+                logger.exception("presence background loop iteration failed")
+            elapsed = time.monotonic() - started
+            wait = max(5.0, PRESENCE_BG_INTERVAL_SECONDS - elapsed)
+            try:
+                await asyncio.sleep(wait)
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                logger.exception("presence loop iteration failed")
-            await asyncio.sleep(PRESENCE_REFRESH_INTERVAL)
-
-    async def _refresh_and_update_panel(self, guild: discord.Guild) -> None:
-        """يحدّث الكاش، وبعدها يحدّث أرقام اللوحة إذا تغيّرت (عشان اللوحة ما تبقى قديمة)."""
-        lock = _presence_locks.setdefault(guild.id, asyncio.Lock())
-        if lock.locked():
-            return
-        await _refresh_presence_cache(guild)
-        try:
-            counts = await _guild_presence_counts(guild)
-            if self._last_panel_counts.get(guild.id) == counts:
-                return
-            self._last_panel_counts[guild.id] = counts
-            await self._update_panel(guild)
-        except Exception:
-            logger.warning("auto panel update failed for guild %s", guild.id, exc_info=True)
 
     @commands.Cog.listener()
     async def on_ready(self):
-        """يشغّل حلقة تحديث الأونلاين + يستأنف أي حملة كانت running قبل Restart."""
+        """يستأنف أي حملة كانت محفوظة بحالة running قبل Restart."""
+        # تأكد إن حلقة الحضور شغالة حتى بعد reconnect
         if self._presence_task is None or self._presence_task.done():
-            self._presence_task = asyncio.create_task(self._presence_loop())
+            self._presence_task = asyncio.create_task(self._presence_background_loop())
         if self._resume_started:
             return
         self._resume_started = True
@@ -1070,13 +1013,11 @@ class BroadcastSystem(commands.Cog):
                     "ما في أي توكن صالح حالياً. أضف بوت جديد أو افحص إعدادات Secrets.",
                 )
 
-            # أونلاين فوراً من الذاكرة — بدون انتظار chunk من ديسكورد
-            # (التحديث يصير بالخلفية داخل _online_member_ids)
-            online_ids = await _online_member_ids(guild, force=False)
+            # أونلاين/أوفلاين من آخر كاش جاهز فوراً (التحديث كل 20ث بالخلفية)
             humans = [m for m in guild.members if not m.bot]
+            online_ids = await _online_member_ids(guild, force=False)
 
             if audience == "online":
-                # نرسل لكل id معروف أونلاين (من الكاش + الحالات الحية)
                 member_ids = list(online_ids)
                 if not member_ids:
                     self._active_broadcasts.pop(guild.id, None)
@@ -1087,10 +1028,19 @@ class BroadcastSystem(commands.Cog):
                         "(Developer Portal → Bot → Privileged Gateway Intents → Presence Intent).",
                     )
             elif audience == "offline":
-                member_ids = [m.id for m in humans if m.id not in online_ids]
+                # أوفلاين = البشر المحمّلين ناقص الأونلاين + أي عضو بالكاش مش أونلاين
+                offline_set = {m.id for m in humans} - online_ids
+                member_ids = list(offline_set)
             else:
                 # all
                 member_ids = [m.id for m in humans]
+                if not member_ids and int(getattr(guild, "member_count", 0) or 0) > 0:
+                    # محاولة تحميل الأعضاء إذا الكاش فاضي
+                    try:
+                        await _ensure_members_cached(guild)
+                        member_ids = [m.id for m in guild.members if not m.bot]
+                    except Exception:
+                        pass
 
             notice_parts = []
             if disabled_count:
@@ -1308,23 +1258,20 @@ class BroadcastSystem(commands.Cog):
         return True
 
     async def _refresh_panel(self, interaction: discord.Interaction) -> None:
-        await self._update_panel(interaction.guild)
-
-    async def _update_panel(self, guild: discord.Guild) -> None:
-        config = await self._config(guild.id)
+        config = await self._config(interaction.guild.id)
         message_id = config.get("message_id")
         channel_id = config.get("channel_id")
         if not message_id or not channel_id:
             return
 
-        channel = guild.get_channel(channel_id)
+        channel = interaction.guild.get_channel(channel_id)
         if channel is None:
             return
         try:
             panel_message = await channel.fetch_message(message_id)
             tokens = _token_records(config.get("tokens", []))
             text = config.get("message") or "لم يتم تحديد رسالة"
-            total, online, offline = await _guild_presence_counts(guild)
+            total, online, offline = await _guild_presence_counts(interaction.guild)
             embed = discord.Embed(
                 title="📡 لوحة البرودكاست",
                 description="يمكنك التحكم في البوت عن طريق الأزرار",
@@ -1402,10 +1349,12 @@ class BroadcastSystem(commands.Cog):
         if allowed:
             return True
 
-        if interaction.response.is_done():
-            await interaction.followup.send(message, ephemeral=True)
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
+        # بدون صلاحية: صمت تام (ما منرد برسالة)
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.defer(ephemeral=True)
+            except Exception:
+                pass
         return False
 
     async def _require_admin(self, interaction: discord.Interaction) -> bool:
@@ -1424,11 +1373,12 @@ class BroadcastSystem(commands.Cog):
         config = await self._config(interaction.guild.id)
         if _can_manage_broadcast_bots(interaction.user, config):
             return True
-        msg = "ما عندك صلاحية إدارة بوتات البرود." + chr(10) + "المسموح: **أعلى رتبة بالسيرفر** أو **رتبة البرود** المعتمدة."
-        if interaction.response.is_done():
-            await interaction.followup.send(msg, ephemeral=True)
-        else:
-            await interaction.response.send_message(msg, ephemeral=True)
+        # بدون صلاحية: صمت تام
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.defer(ephemeral=True)
+            except Exception:
+                pass
         return False
 
     async def save_token(self, interaction: discord.Interaction, token: str):
@@ -1621,15 +1571,13 @@ class BroadcastSystem(commands.Cog):
             return
         config = await self._config(message.guild.id)
         if not message.author.guild_permissions.administrator:
-            await message.reply("ليس لديك صلاحية Administrator لاستخدام البرودكاست.")
+            # بدون صلاحية: صمت تام متل أمر التايم
             return
         whitelist_role_id = config.get("whitelist_role_id")
         if whitelist_role_id and not any(
             role.id == whitelist_role_id for role in message.author.roles
         ):
-            await message.reply(
-                "حتى لو معك Administrator، لازم تكون معك رتبة whitelist الخاصة بالبرودكاست."
-            )
+            # بدون رتبة البرود: صمت تام
             return
         broadcast_message = broadcast_message.strip()
         if not broadcast_message:
@@ -1939,17 +1887,6 @@ class BroadcastSystem(commands.Cog):
                 f"{chr(10)}🟢 أونلاين: **{online}**"
                 f"{chr(10)}⚫ أوفلاين: **{offline}**"
             )
-            st = _presence_stats.get(guild.id)
-            if st:
-                text += (
-                    f"{chr(10)}{chr(10)}🔧 تشخيص آخر جلب:"
-                    f"{chr(10)}• chunk نجح: **{'نعم' if st['chunk_ok'] else 'لا (انتهت المهلة/فشل)'}**"
-                    f"{chr(10)}• أعضاء رجعوا من الجلب: **{st['fetched']}** من {guild.member_count}"
-                    f"{chr(10)}• أونلاين من الجلب: **{st['chunk_online']}**"
-                    f"{chr(10)}• أونلاين من الذاكرة الحيّة: **{st['memory_online']}**"
-                    f"{chr(10)}• بوتات أونلاين (غير محسوبة): **{st['bots_online']}**"
-                    f"{chr(10)}• مدة الجلب: **{st['seconds']}ث**"
-                )
             await interaction.followup.send(text, ephemeral=True)
         except Exception as e:
             logger.exception("refresh-broad failed")
