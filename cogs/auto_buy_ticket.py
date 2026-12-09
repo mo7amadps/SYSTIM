@@ -221,8 +221,14 @@ async def _send_purchase_log(
     note: str = "",
 ) -> None:
     conf = await Storage.get_guild(guild.id)
+    ab = conf.get(SECTION) or {}
     tsettings = ((conf.get("tickets") or {}).get("types") or {}).get(str(ticket_num), {}) or {}
-    log_id = tsettings.get("purchase_log_channel_id") or tsettings.get("log_channel_id")
+    # أولوية: لوق أمر ticket-aoto-buy ثم لوق نوع التذكرة
+    log_id = (
+        ab.get("purchase_log_channel_id")
+        or tsettings.get("purchase_log_channel_id")
+        or tsettings.get("log_channel_id")
+    )
     if not log_id:
         return
     log_ch = guild.get_channel(int(log_id))
@@ -501,8 +507,8 @@ class AutoBuyTicketSystem(commands.Cog):
             pass
 
     @app_commands.command(
-        name="auto-buy-tickit",
-        description="إعداد شراء رتبة تلقائي داخل التذاكر عبر ProBot (مع الضريبة)",
+        name="ticket-aoto-buy",
+        description="إعداد نظام التذكرة + شراء رتبة تلقائي (ProBot)",
     )
     @app_commands.describe(
         enabled="تفعيل أو إيقاف النظام",
@@ -512,6 +518,7 @@ class AutoBuyTicketSystem(commands.Cog):
         tax_percent="نسبة ضريبة ProBot (افتراضي 5)",
         recipient_format="شكل المستلم بأمر النسخ: id أو username",
         ticket_types="أرقام أنواع التذاكر مفصولة بفاصلة، مثال: 1,2 — فاضي = كل الأنواع",
+        purchase_logs="روم لوق المشتريات (مين / كم / متى)",
         title="عنوان رسالة العرض (اختياري)",
         description="وصف مخصص (اختياري)",
     )
@@ -523,7 +530,7 @@ class AutoBuyTicketSystem(commands.Cog):
     )
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
-    async def auto_buy_tickit(
+    async def ticket_aoto_buy(
         self,
         interaction: discord.Interaction,
         enabled: bool,
@@ -533,6 +540,7 @@ class AutoBuyTicketSystem(commands.Cog):
         tax_percent: app_commands.Range[float, 0, 50] = 5.0,
         recipient_format: app_commands.Choice[str] | None = None,
         ticket_types: str | None = None,
+        purchase_logs: discord.TextChannel | None = None,
         title: str | None = None,
         description: str | None = None,
     ):
@@ -563,13 +571,17 @@ class AutoBuyTicketSystem(commands.Cog):
             "title": (title or "شراء رتبة").strip()[:80],
             "description": (description.strip() if description else None),
         }
+        if purchase_logs is not None:
+            updates["purchase_log_channel_id"] = purchase_logs.id
         await Storage.update_guild(interaction.guild.id, SECTION, updates)
 
         target = str(recipient.id) if fmt == "id" else recipient.name
         status = "🟢 مفعّل" if enabled else "🔴 متوقّف"
         types_txt = ", ".join(str(t) for t in types_list) if types_list else "كل الأنواع"
+        cfg_now = await _cfg(interaction.guild.id)
+        log_id = cfg_now.get("purchase_log_channel_id")
         embed = discord.Embed(
-            title="✅ إعداد Auto-Buy Ticket",
+            title="✅ إعداد /ticket-aoto-buy",
             color=discord.Color.green() if enabled else discord.Color.orange(),
             timestamp=datetime.now(timezone.utc),
         )
@@ -581,16 +593,18 @@ class AutoBuyTicketSystem(commands.Cog):
         embed.add_field(name="المستلم", value=recipient.mention, inline=True)
         embed.add_field(name="شكل الأمر", value=fmt, inline=True)
         embed.add_field(name="أنواع التذاكر", value=types_txt, inline=False)
+        if log_id:
+            embed.add_field(name="لوق المشتريات", value=f"<#{log_id}>", inline=False)
         embed.add_field(name="أمر النسخ", value=f"```credit {target} {transfer}```", inline=False)
         embed.add_field(
             name="التشغيل",
-            value="بعد التحويل الناجح من ProBot → الرتبة **أوتو**.",
+            value="يفتح تكت عادي من البانل → تظهر رسالة الشراء → تحويل ProBot → رتبة **أوتو**.",
             inline=False,
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
-    @auto_buy_tickit.error
-    async def auto_buy_tickit_error(self, interaction: discord.Interaction, error):
+    @ticket_aoto_buy.error
+    async def ticket_aoto_buy_error(self, interaction: discord.Interaction, error):
         if isinstance(error, app_commands.MissingPermissions):
             return
         if not interaction.response.is_done():

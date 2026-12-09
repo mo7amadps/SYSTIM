@@ -510,6 +510,7 @@ def _default_guild() -> dict:
             "tax_percent": 5.0,        # ضريبة برو بوت %
             "recipient_format": "id",  # id أو username بأمر النسخ
             "ticket_types": [],        # أرقام أنواع التذاكر؛ فارغ = كل الأنواع
+            "purchase_log_channel_id": None,  # لوق المشتريات من /ticket-aoto-buy
             "title": "شراء رتبة",
             "description": None,       # اختياري؛ إذا فاضي نستخدم نص افتراضي
         },
