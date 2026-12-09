@@ -153,6 +153,14 @@ class TicketControlView(discord.ui.View):
         if not (has_admin or has_role or is_claimer or is_owner or is_towner):
             await interaction.response.send_message("❌ بس الستاف أو صاحب التذكرة يقدر يسكرها!", ephemeral=True)
             return
+        # تحويل Auto-Buy وصل وما انعطت الرتبة → لا تسكّر التكت تلقائي/عادي
+        if ticket.get("autobuy_unresolved") and not (has_admin or is_owner):
+            await interaction.response.send_message(
+                "⚠️ في تحويل Auto-Buy معلّق (الرتبة ما انعطت). "
+                "الإدارة فقط تقدر تسكر التذكرة بعد ما تحل الموضوع.",
+                ephemeral=True,
+            )
+            return
         tqeem = _s(settings, "tqeem_room_id", "tqeem_room")
         if tqeem:
             await interaction.response.send_message(
@@ -1037,6 +1045,14 @@ class TicketSystem(commands.Cog):
         if _s(settings, "line"):
             await channel.send(content=str(_s(settings, "line")))
 
+        # عرض شراء الرتبة التلقائي (Auto-Buy) إن كان مفعّلاً
+        try:
+            from cogs.auto_buy_ticket import maybe_send_auto_buy
+
+            await maybe_send_auto_buy(channel, interaction.user, ticket_num, interaction.guild)
+        except Exception:
+            pass
+
         log_id = _s(settings, "log_channel_id", "ticket_logs")
         if log_id:
             log_ch = interaction.guild.get_channel(int(log_id))
@@ -1167,11 +1183,12 @@ class TicketSystem(commands.Cog):
     @app_commands.command(name="ticket-setup", description="ضبط اعدادات تذكرة")
     @app_commands.describe(
         ticket="اختر رقم التذكرة", name="اسم التذكرة", category="الكاتيقوري",
-        role="الرول اللي يشوف التذكرة", admin="رول الادمن",
+        role="رول يشوف التذكرة فقط (بدون كتابة)", admin="رول الادمن (يشوف ويكتب)",
         ownership="استدعاء صاحب السيرفر؟", reason="طلب سبب عند الفتح؟",
         username_number="إظهار اسم ورقم المستخدم", welcome_msg="رسالة الترحيب",
         welcome_image="رابط صورة الترحيب", mentions="منشن عند الفتح", line="سطر إضافي",
-        ticket_logs="روم اللوقز", close_category="كاتيقوري بعد الإغلاق",
+        ticket_logs="روم لوق التذاكر", purchase_logs="روم لوق مشتريات Auto-Buy (مين/كم/متى)",
+        close_category="كاتيقوري بعد الإغلاق",
     )
     @app_commands.choices(
         ownership=[app_commands.Choice(name="نعم", value="yes"), app_commands.Choice(name="لا", value="no")],
@@ -1187,6 +1204,7 @@ class TicketSystem(commands.Cog):
         ownership: str | None = None, reason: str | None = None, username_number: str | None = None,
         welcome_msg: str | None = None, welcome_image: str | None = None, mentions: str | None = None,
         line: str | None = None, ticket_logs: discord.TextChannel | None = None,
+        purchase_logs: discord.TextChannel | None = None,
         close_category: discord.CategoryChannel | None = None,
         tqeem_room: discord.TextChannel | None = None,
     ):
@@ -1199,6 +1217,7 @@ class TicketSystem(commands.Cog):
             "ownership": ownership, "reason": reason, "username_number": username_number,
             "welcome_msg": welcome_msg, "welcome_image": welcome_image, "mentions": mentions, "line": line,
             "log_channel_id": ticket_logs.id if ticket_logs else None,
+            "purchase_log_channel_id": purchase_logs.id if purchase_logs else None,
             "close_category_id": close_category.id if close_category else None,
             "tqeem_room_id": tqeem_room.id if tqeem_room else None,
         }
@@ -1220,7 +1239,9 @@ class TicketSystem(commands.Cog):
         if current.get("welcome_image"): lines.append("🖼️ صورة الترحيب: موجودة")
         if current.get("mentions"): lines.append(f"📢 منشن: **{current['mentions']}**")
         if current.get("line"): lines.append(f"➖ الـ Line: **{current['line']}**")
-        if current.get("log_channel_id"): lines.append(f"📋 لوقز: <#{current['log_channel_id']}>")
+        if current.get("log_channel_id"): lines.append(f"📋 لوق التذاكر: <#{current['log_channel_id']}>")
+        if current.get("purchase_log_channel_id"):
+            lines.append(f"🛒 لوق المشتريات: <#{current['purchase_log_channel_id']}>")
         if current.get("close_category_id"): lines.append(f"🔒 كاتيقوري الإغلاق: <#{current['close_category_id']}>")
         if current.get("tqeem_room_id"): lines.append(f"⭐ روم التقييم: <#{current['tqeem_room_id']}>")
 
@@ -1247,6 +1268,20 @@ class TicketSystem(commands.Cog):
             return
         if not await self._can_close(interaction.user, interaction.guild, ticket):
             await interaction.response.send_message("❌ بس الستاف أو صاحب التذكرة يقدر يسكرها!", ephemeral=True)
+            return
+        member = interaction.user
+        is_admin_close = (
+            isinstance(member, discord.Member)
+            and (
+                member.guild_permissions.administrator
+                or interaction.guild.owner_id == member.id
+            )
+        )
+        if ticket.get("autobuy_unresolved") and not is_admin_close:
+            await interaction.response.send_message(
+                "⚠️ في تحويل Auto-Buy معلّق (الرتبة ما انعطت). الإدارة فقط تقدر تسكر بعد الحل.",
+                ephemeral=True,
+            )
             return
         settings = await self._type_settings(interaction.guild.id, ticket["ticket_num"])
         tqeem = _s(settings, "tqeem_room_id", "tqeem_room")

@@ -501,6 +501,18 @@ def _default_guild() -> dict:
             "counter": 0,
             "max_open_per_user": 4,  # أقصى عدد تذاكر مفتوحة لنفس العضو
         },
+        "auto_buy_ticket": {
+            # شراء رتبة تلقائي داخل التذكرة عبر تحويل ProBot (مع الضريبة)
+            "enabled": False,
+            "role_id": None,           # الرتبة المعروضة للشراء
+            "price": 0,                # السعر الصافي اللي يوصل للمستلم
+            "recipient_id": None,      # آيدي الشخص اللي يستلم التحويل
+            "tax_percent": 5.0,        # ضريبة برو بوت %
+            "recipient_format": "id",  # id أو username بأمر النسخ
+            "ticket_types": [],        # أرقام أنواع التذاكر؛ فارغ = كل الأنواع
+            "title": "شراء رتبة",
+            "description": None,       # اختياري؛ إذا فاضي نستخدم نص افتراضي
+        },
         "giveaways": {
             # {message_id: {prize, channel_id, end_time, winners, participants, host, image, thumbnail, forced_winners}}
             "active": {},

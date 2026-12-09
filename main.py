@@ -91,6 +91,7 @@ INITIAL_COGS = [
     "cogs.suggestion_system",
     "cogs.auto_role_system",
     "cogs.ticket_system",
+    "cogs.auto_buy_ticket",
     "cogs.giveaway_system",
     "cogs.wheel_system",
     "cogs.filter_system",
