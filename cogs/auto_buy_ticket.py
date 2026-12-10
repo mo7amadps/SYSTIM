@@ -363,12 +363,91 @@ async def maybe_send_auto_buy(
         logger.exception("failed to send auto-buy offer in %s", channel.id)
 
 
+class AutoBuyPanelView(discord.ui.View):
+    """بانل ثابت لفتح تذكرة الشراء (ProBot Auto-Buy)."""
+
+    def __init__(self, ticket_num: int = 1, button_label: str = "شراء رتبة"):
+        super().__init__(timeout=None)
+        self.ticket_num = int(ticket_num)
+        btn = discord.ui.Button(
+            label=(button_label or "شراء رتبة")[:80],
+            emoji="🛒",
+            style=discord.ButtonStyle.success,
+            custom_id=f"autobuy:panel_open:{self.ticket_num}",
+        )
+        btn.callback = self._open
+        self.add_item(btn)
+
+    async def _open(self, interaction: discord.Interaction):
+        # رقم النوع من custom_id حتى يبقى شغّال بعد الريستارت
+        ticket_num = self.ticket_num
+        cid = getattr(interaction, "data", {}) or {}
+        custom = ""
+        try:
+            custom = str((cid.get("custom_id") if isinstance(cid, dict) else "") or "")
+        except Exception:
+            custom = ""
+        if custom.startswith("autobuy:panel_open:"):
+            try:
+                ticket_num = int(custom.rsplit(":", 1)[-1])
+            except ValueError:
+                pass
+
+        cfg = await _cfg(interaction.guild.id)
+        if not cfg.get("enabled"):
+            await interaction.response.send_message(
+                "❌ نظام الشراء التلقائي غير مفعّل. استخدم `/ticket-aoto-buy`.",
+                ephemeral=True,
+            )
+            return
+
+        allowed = cfg.get("ticket_types") or []
+        if allowed:
+            try:
+                allowed_set = {int(x) for x in allowed}
+            except Exception:
+                allowed_set = set()
+            if allowed_set and ticket_num not in allowed_set:
+                await interaction.response.send_message(
+                    f"❌ نوع التذكرة `{ticket_num}` غير مسموح في إعداد Auto-Buy.",
+                    ephemeral=True,
+                )
+                return
+
+        ticket_cog = interaction.client.get_cog("TicketSystem")
+        if ticket_cog is None:
+            await interaction.response.send_message("❌ نظام التذاكر غير محمّل.", ephemeral=True)
+            return
+
+        settings = await ticket_cog._type_settings(interaction.guild.id, ticket_num)
+        if not settings:
+            await interaction.response.send_message(
+                f"❌ نوع التذكرة `{ticket_num}` غير معدّ. استخدم `/ticket-aoto-buy` أولاً.",
+                ephemeral=True,
+            )
+            return
+
+        # نفس مسار البانل العادي: سبب اختياري
+        reason_needed = str(settings.get("reason") or "").lower() == "yes"
+        if reason_needed:
+            from cogs.ticket_system import TicketReasonModal
+
+            await interaction.response.send_modal(TicketReasonModal(ticket_cog, ticket_num))
+            return
+
+        await ticket_cog.open_ticket(interaction, ticket_num, None)
+
+
 class AutoBuyTicketSystem(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
     async def cog_load(self):
         self.bot.add_view(AutoBuyView())
+        # أزرار بانل لأنواع 1–15 (بعد الريستارت)
+        for n in range(1, 16):
+            self.bot.add_view(AutoBuyPanelView(ticket_num=n))
+        self.bot.add_view(ProBotTicketPanelView())
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -508,19 +587,25 @@ class AutoBuyTicketSystem(commands.Cog):
 
     @app_commands.command(
         name="ticket-aoto-buy",
-        description="إعداد نظام التذكرة + شراء رتبة تلقائي (ProBot)",
+        description="سيت أب كامل لتذكرة الشراء التلقائي (ProBot) — مستقل عن /ticket-setup",
     )
     @app_commands.describe(
         enabled="تفعيل أو إيقاف النظام",
-        role="الرتبة اللي بتنباع",
+        sell_role="الرتبة اللي بتنباع بعد التحويل",
         price="السعر الصافي اللي يوصل للمستلم",
         recipient="الشخص اللي يستلم تحويل ProBot",
+        category="كاتيجوري رومات تذاكر الشراء",
+        viewer_role="رول يشوف التذكرة فقط (بدون كتابة)",
+        admin_role="رول الإدارة (يشوف ويكتب)",
+        ticket_type="رقم نوع تذكرة الشراء (1-15) — مستقل عن التكت العادي",
         tax_percent="نسبة ضريبة ProBot (افتراضي 5)",
         recipient_format="شكل المستلم بأمر النسخ: id أو username",
-        ticket_types="أرقام أنواع التذاكر مفصولة بفاصلة، مثال: 1,2 — فاضي = كل الأنواع",
         purchase_logs="روم لوق المشتريات (مين / كم / متى)",
-        title="عنوان رسالة العرض (اختياري)",
-        description="وصف مخصص (اختياري)",
+        ticket_logs="روم لوق فتح/إغلاق تذاكر الشراء (اختياري)",
+        ticket_name="اسم بادئة روم التذكرة (افتراضي: buy)",
+        welcome_msg="رسالة ترحيب داخل التذكرة (اختياري)",
+        title="عنوان رسالة الشراء (اختياري)",
+        description="وصف رسالة الشراء (اختياري)",
     )
     @app_commands.choices(
         recipient_format=[
@@ -534,77 +619,234 @@ class AutoBuyTicketSystem(commands.Cog):
         self,
         interaction: discord.Interaction,
         enabled: bool,
-        role: discord.Role,
+        sell_role: discord.Role,
         price: app_commands.Range[int, 1, 100_000_000],
         recipient: discord.Member,
+        category: discord.CategoryChannel,
+        viewer_role: discord.Role | None = None,
+        admin_role: discord.Role | None = None,
+        ticket_type: app_commands.Range[int, 1, 15] = 15,
         tax_percent: app_commands.Range[float, 0, 50] = 5.0,
         recipient_format: app_commands.Choice[str] | None = None,
-        ticket_types: str | None = None,
         purchase_logs: discord.TextChannel | None = None,
+        ticket_logs: discord.TextChannel | None = None,
+        ticket_name: str | None = None,
+        welcome_msg: str | None = None,
         title: str | None = None,
         description: str | None = None,
     ):
-        types_list: list[int] = []
-        if ticket_types and ticket_types.strip():
-            for part in ticket_types.replace(" ", "").split(","):
-                if not part:
-                    continue
-                try:
-                    types_list.append(int(part))
-                except ValueError:
-                    await interaction.response.send_message(
-                        f"❌ رقم نوع تذكرة غير صالح: `{part}`",
-                        ephemeral=True,
-                    )
-                    return
-
         fmt = (recipient_format.value if recipient_format else "id")
         transfer = _calc_transfer_amount(int(price), float(tax_percent))
+        tnum = int(ticket_type)
+
+        # 1) إعدادات Auto-Buy
         updates = {
             "enabled": bool(enabled),
-            "role_id": role.id,
+            "role_id": sell_role.id,
             "price": int(price),
             "recipient_id": recipient.id,
             "tax_percent": float(tax_percent),
             "recipient_format": fmt,
-            "ticket_types": types_list,
+            "ticket_types": [tnum],
+            "ticket_type": tnum,
             "title": (title or "شراء رتبة").strip()[:80],
             "description": (description.strip() if description else None),
+            "category_id": category.id,
+            "viewer_role_id": viewer_role.id if viewer_role else None,
+            "admin_role_id": admin_role.id if admin_role else None,
         }
         if purchase_logs is not None:
             updates["purchase_log_channel_id"] = purchase_logs.id
+        if ticket_logs is not None:
+            updates["ticket_log_channel_id"] = ticket_logs.id
         await Storage.update_guild(interaction.guild.id, SECTION, updates)
+
+        # 2) نوع تذكرة كامل داخل tickets.types — بدون /ticket-setup
+        conf = await Storage.get_guild(interaction.guild.id)
+        types = dict((conf.get("tickets") or {}).get("types") or {})
+        current = dict(types.get(str(tnum), {}))
+        current.update(
+            {
+                "name": (ticket_name or "buy").strip()[:40] or "buy",
+                "category_id": category.id,
+                "role_id": viewer_role.id if viewer_role else None,
+                "admin_id": admin_role.id if admin_role else None,
+                "ownership": "no",
+                "reason": "no",
+                "username_number": "no",
+                "welcome_msg": (
+                    welcome_msg
+                    or "مرحباً — هذه تذكرة شراء. اتبع تعليمات التحويل في الرسالة التالية."
+                ),
+                "log_channel_id": ticket_logs.id if ticket_logs else current.get("log_channel_id"),
+                "purchase_log_channel_id": (
+                    purchase_logs.id if purchase_logs else current.get("purchase_log_channel_id")
+                ),
+            }
+        )
+        types[str(tnum)] = current
+        await Storage.update_guild(interaction.guild.id, "tickets", {"types": types})
 
         target = str(recipient.id) if fmt == "id" else recipient.name
         status = "🟢 مفعّل" if enabled else "🔴 متوقّف"
-        types_txt = ", ".join(str(t) for t in types_list) if types_list else "كل الأنواع"
-        cfg_now = await _cfg(interaction.guild.id)
-        log_id = cfg_now.get("purchase_log_channel_id")
         embed = discord.Embed(
-            title="✅ إعداد /ticket-aoto-buy",
+            title="✅ سيت أب /ticket-aoto-buy",
+            description="النظام مستقل عن `/ticket-setup`. الخطوة التالية: `/ticket-aoto-panel`",
             color=discord.Color.green() if enabled else discord.Color.orange(),
             timestamp=datetime.now(timezone.utc),
         )
         embed.add_field(name="الحالة", value=status, inline=True)
-        embed.add_field(name="الرتبة", value=role.mention, inline=True)
+        embed.add_field(name="نوع التذكرة", value=f"**{tnum}**", inline=True)
+        embed.add_field(name="الرتبة للبيع", value=sell_role.mention, inline=True)
         embed.add_field(name="السعر الصافي", value=f"**{int(price):,}**", inline=True)
-        embed.add_field(name="ضريبة ProBot", value=f"**{float(tax_percent):g}%**", inline=True)
-        embed.add_field(name="المشتري يحوّل", value=f"**{transfer:,}**", inline=True)
+        embed.add_field(name="مع الضريبة", value=f"**{transfer:,}**", inline=True)
         embed.add_field(name="المستلم", value=recipient.mention, inline=True)
-        embed.add_field(name="شكل الأمر", value=fmt, inline=True)
-        embed.add_field(name="أنواع التذاكر", value=types_txt, inline=False)
-        if log_id:
-            embed.add_field(name="لوق المشتريات", value=f"<#{log_id}>", inline=False)
+        embed.add_field(name="الكاتيجوري", value=category.mention, inline=True)
+        if viewer_role:
+            embed.add_field(name="رول مشاهدة فقط", value=viewer_role.mention, inline=True)
+        if admin_role:
+            embed.add_field(name="رول الإدارة", value=admin_role.mention, inline=True)
+        if purchase_logs:
+            embed.add_field(name="لوق المشتريات", value=purchase_logs.mention, inline=True)
+        if ticket_logs:
+            embed.add_field(name="لوق التذاكر", value=ticket_logs.mention, inline=True)
         embed.add_field(name="أمر النسخ", value=f"```credit {target} {transfer}```", inline=False)
         embed.add_field(
-            name="التشغيل",
-            value="يفتح تكت عادي من البانل → تظهر رسالة الشراء → تحويل ProBot → رتبة **أوتو**.",
+            name="الخطوات",
+            value="1️⃣ `/ticket-aoto-buy` ✓\n2️⃣ `/ticket-aoto-panel` لنشر البانل",
             inline=False,
         )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @ticket_aoto_buy.error
     async def ticket_aoto_buy_error(self, interaction: discord.Interaction, error):
+        if isinstance(error, app_commands.MissingPermissions):
+            return
+        if not interaction.response.is_done():
+            await interaction.response.send_message(f"خطأ: {error}", ephemeral=True)
+
+    @app_commands.command(
+        name="ticket-aoto-panel",
+        description="نشر بانل تذكرة الشراء (ProBot Auto-Buy) في روم",
+    )
+    @app_commands.describe(
+        channel="الروم اللي ينحط فيه البانل",
+        ticket_type="رقم نوع التذكرة (من /ticket-setup) — افتراضي 1 أو أول نوع بـ Auto-Buy",
+        title="عنوان البانل",
+        description="وصف البانل",
+        button_label="نص زر فتح التذكرة",
+        color="لون الإمبيد: gold / blue / green / red",
+    )
+    @app_commands.choices(
+        color=[
+            app_commands.Choice(name="ذهبي", value="gold"),
+            app_commands.Choice(name="أزرق", value="blue"),
+            app_commands.Choice(name="أخضر", value="green"),
+            app_commands.Choice(name="أحمر", value="red"),
+        ]
+    )
+    @app_commands.guild_only()
+    @app_commands.checks.has_permissions(administrator=True)
+    async def ticket_aoto_panel(
+        self,
+        interaction: discord.Interaction,
+        channel: discord.TextChannel,
+        ticket_type: app_commands.Range[int, 1, 15] | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        button_label: str | None = None,
+        color: app_commands.Choice[str] | None = None,
+    ):
+        cfg = await _cfg(interaction.guild.id)
+        if not cfg.get("enabled"):
+            await interaction.response.send_message(
+                "❌ فعّل النظام أولاً بـ `/ticket-aoto-buy`.",
+                ephemeral=True,
+            )
+            return
+
+        # رقم النوع من الإعداد الكامل
+        tnum = int(ticket_type) if ticket_type else None
+        if tnum is None:
+            if cfg.get("ticket_type"):
+                tnum = int(cfg["ticket_type"])
+            else:
+                types = cfg.get("ticket_types") or []
+                tnum = int(types[0]) if types else 15
+
+        ticket_cog = interaction.client.get_cog("TicketSystem")
+        if ticket_cog is None:
+            await interaction.response.send_message("❌ نظام التذاكر غير محمّل.", ephemeral=True)
+            return
+        settings = await ticket_cog._type_settings(interaction.guild.id, tnum)
+        if not settings:
+            await interaction.response.send_message(
+                f"❌ نوع التذكرة `{tnum}` غير معدّ. اضبط السِيت أب بـ `/ticket-aoto-buy` أولاً.",
+                ephemeral=True,
+            )
+            return
+
+        color_map = {
+            "gold": discord.Color.gold(),
+            "blue": discord.Color.blurple(),
+            "green": discord.Color.green(),
+            "red": discord.Color.red(),
+        }
+        ckey = color.value if color else "gold"
+        embed_color = color_map.get(ckey, discord.Color.gold())
+
+        role_id = cfg.get("role_id")
+        role = interaction.guild.get_role(int(role_id)) if role_id else None
+        price = int(cfg.get("price") or 0)
+        tax = float(cfg.get("tax_percent") or 5)
+        transfer = _calc_transfer_amount(price, tax)
+
+        emb_title = (title or cfg.get("title") or "شراء رتبة").strip()[:256]
+        if description and description.strip():
+            emb_desc = description.strip()
+        elif cfg.get("description"):
+            emb_desc = str(cfg.get("description"))
+        else:
+            emb_desc = (
+                f"اضغط الزر تحت لفتح **تذكرة شراء**.\n"
+                f"بعد الفتح توصلك تعليمات التحويل عبر **ProBot**.\n\n"
+                f"**الرتبة:** {role.mention if role else '—'}\n"
+                f"**السعر الصافي:** **{price:,}**\n"
+                f"**مع الضريبة تقريباً:** **{transfer:,}**"
+            )
+
+        embed = discord.Embed(
+            title=f"🛒 {emb_title}",
+            description=emb_desc,
+            color=embed_color,
+            timestamp=datetime.now(timezone.utc),
+        )
+        if interaction.guild.icon:
+            embed.set_footer(text=interaction.guild.name, icon_url=interaction.guild.icon.url)
+
+        label = (button_label or "فتح تذكرة الشراء").strip()[:80]
+        view = AutoBuyPanelView(ticket_num=tnum, button_label=label)
+
+        try:
+            msg = await channel.send(embed=embed, view=view)
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                f"❌ ما عندي صلاحية أرسل في {channel.mention}.",
+                ephemeral=True,
+            )
+            return
+        except discord.HTTPException as e:
+            await interaction.response.send_message(f"❌ فشل نشر البانل: {e}", ephemeral=True)
+            return
+
+        await interaction.response.send_message(
+            f"✅ تم نشر بانل Auto-Buy في {channel.mention}\n"
+            f"نوع التذكرة: **{tnum}** · الرسالة: {msg.jump_url}",
+            ephemeral=True,
+        )
+
+    @ticket_aoto_panel.error
+    async def ticket_aoto_panel_error(self, interaction: discord.Interaction, error):
         if isinstance(error, app_commands.MissingPermissions):
             return
         if not interaction.response.is_done():

@@ -199,23 +199,28 @@ async def _ensure_members_cached(guild: discord.Guild) -> None:
 
 
 def _online_from_memory(guild: discord.Guild) -> set[int]:
-    """يرجع الأونلاين من الذاكرة فوراً بدون أي طلب لـ Discord (كاش + guild.members)."""
+    """
+    الأونلاين الحالي فقط من حالات الأعضاء الحية.
+    ما نرجّع ناس من الكاش القديم إذا صاروا offline — عشان البرود/اللوحة
+    ما تحط اللي فصلوا.
+    """
     online: set[int] = set()
-    cached = _presence_cache.get(guild.id)
-    if cached:
-        online.update(cached[1])
     for member in guild.members:
-        if not member.bot and _member_is_online(member):
+        if member.bot:
+            continue
+        if _member_is_online(member):
             online.add(member.id)
+    # حدّث الكاش ليطابق الواقع الحالي (يشيل اللي فصلوا)
+    _presence_cache[guild.id] = (time.monotonic(), set(online))
     return online
 
 
 async def _sync_presence_fetch(guild: discord.Guild, timeout: float) -> set[int]:
     """
-    يجلب الأونلاين من ديسكورد (presence chunk) ويدمج مع الذاكرة.
-    يرجع set حتى لو فشل جزئياً — ما بيرجع فاضي إلا إذا فعلاً ما في أحد.
+    يجلب الأونلاين الحالي من ديسكورد (presence chunk) + الحالات الحية.
+    الكاش يُستبدل بالكامل — ما يتراكم فيه ناس فصلوا.
     """
-    online = _online_from_memory(guild)
+    online: set[int] = set()
     try:
         await _ensure_members_cached(guild)
         fetched = await asyncio.wait_for(
@@ -227,16 +232,16 @@ async def _sync_presence_fetch(guild: discord.Guild, timeout: float) -> set[int]
                 online.add(member.id)
     except Exception:
         logger.warning(
-            "presence chunk failed for guild %s; using memory snapshot (%s ids)",
+            "presence chunk failed for guild %s; using live statuses only",
             guild.id,
-            len(online),
             exc_info=True,
         )
     for member in guild.members:
         if not member.bot and _member_is_online(member):
             online.add(member.id)
-    if online:
-        _presence_cache[guild.id] = (time.monotonic(), online)
+        elif not member.bot and member.id in online and not _member_is_online(member):
+            online.discard(member.id)
+    _presence_cache[guild.id] = (time.monotonic(), set(online))
     return online
 
 
@@ -284,23 +289,16 @@ async def _online_member_ids(guild: discord.Guild, force: bool = False) -> set[i
 async def _guild_presence_counts(
     guild: discord.Guild, force: bool = False
 ) -> tuple[int, int, int]:
-    """إجمالي · أونلاين · أوفلاين — بشر بدون بوتات."""
+    """إجمالي · أونلاين · أوفلاين — بشر بدون بوتات (أونلاين = الحالي فقط)."""
     online_ids = await _online_member_ids(guild, force=force)
     humans = [m for m in guild.members if not m.bot]
-    # لو الكاش فيه أونلاين أكثر من اللي محملين محلياً، نعتمد الكاش للعدد
-    total = max(len(humans), len(online_ids))
-    # تقدير أفضل للإجمالي من member_count إذا متاح
+    total = len(humans)
     mc = int(getattr(guild, "member_count", 0) or 0)
     if mc > 0:
-        # نطرح تقريباً البوتات الظاهرة
         bots = sum(1 for m in guild.members if m.bot)
-        approx_humans = max(0, mc - bots)
-        total = max(total, approx_humans)
-    online = len(online_ids) if online_ids else sum(
-        1 for m in humans if m.id in online_ids
-    )
-    # لو online_ids أصغر من تقاطع members، خذ الأكبر
-    online = max(online, sum(1 for m in humans if m.id in online_ids))
+        total = max(total, max(0, mc - bots))
+    # لا نكبّر رقم الأونلاين فوق الحالات الحية المعروفة
+    online = len(online_ids)
     return total, online, max(0, total - online)
 
 
@@ -818,6 +816,22 @@ class BroadcastSystem(commands.Cog):
         if self._resume_started:
             return
         self._resume_started = True
+
+    @commands.Cog.listener()
+    async def on_presence_update(self, before: discord.Member, after: discord.Member):
+        """حدّث كاش الأونلاين فوراً لما حد يتصل أو يفصل — بدون انتظار 20 ثانية."""
+        if after.bot or not after.guild:
+            return
+        cached = _presence_cache.get(after.guild.id)
+        online_set = set(cached[1]) if cached else set()
+        was_online = _member_is_online(before) if before else (after.id in online_set)
+        is_online = _member_is_online(after)
+        if is_online and not was_online:
+            online_set.add(after.id)
+            _presence_cache[after.guild.id] = (time.monotonic(), online_set)
+        elif was_online and not is_online:
+            online_set.discard(after.id)
+            _presence_cache[after.guild.id] = (time.monotonic(), online_set)
         for guild_id, campaign in await Storage.get_broadcast_campaigns("running"):
             guild = self.bot.get_guild(guild_id)
             if guild is None:
