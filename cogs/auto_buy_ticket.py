@@ -447,7 +447,6 @@ class AutoBuyTicketSystem(commands.Cog):
         # أزرار بانل لأنواع 1–15 (بعد الريستارت)
         for n in range(1, 16):
             self.bot.add_view(AutoBuyPanelView(ticket_num=n))
-        self.bot.add_view(ProBotTicketPanelView())
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
