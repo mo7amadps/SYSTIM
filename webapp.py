@@ -1948,13 +1948,18 @@ async def embed_option_add(
     if not label:
         return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=اسم الخيار مطلوب", status_code=303)
     vurl = (video_url or "").strip() or None
+    if vurl:
+        vurl = vurl.split()[0]
+    vname = None
+    if vurl:
+        vname = vurl.split("?")[0].rstrip("/").split("/")[-1] or "video.mp4"
     option = {
         "label": label,
         "title": (title or label)[:256],
         "text": (text or "")[:4000],
         "image_url": (image_url or "").strip() or None,
         "video_url": vurl,
-        "video_filename": (vurl.rstrip("/").split("/")[-1] if vurl else None) or "video.mp4",
+        "video_filename": vname or "video.mp4",
         "color": _parse_hex_color(color),
     }
     result = await storage_ref.add_embed_option(int(guild_id), panel_id.strip(), option)
@@ -2006,6 +2011,11 @@ async def embed_option_update(
     if not new_label:
         return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=اسم الخيار مطلوب", status_code=303)
     vurl = (video_url or "").strip() or None
+    if vurl:
+        vurl = vurl.split()[0]
+    vname = None
+    if vurl:
+        vname = vurl.split("?")[0].rstrip("/").split("/")[-1] or "video.mp4"
     result = await storage_ref.update_embed_option(
         int(guild_id),
         panel_id.strip(),
@@ -2016,7 +2026,7 @@ async def embed_option_update(
             "text": (text or "")[:4000],
             "image_url": (image_url or "").strip() or None,
             "video_url": vurl,
-            "video_filename": (vurl.rstrip("/").split("/")[-1] if vurl else None) or "video.mp4",
+            "video_filename": vname or "video.mp4",
             "color": _parse_hex_color(color),
         },
     )

@@ -16,14 +16,31 @@ _MAX_VIDEO_BYTES = 100 * 1024 * 1024
 _VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
 
 
+def _guess_video_filename(url: str, filename: str | None = None) -> str:
+    """يستخرج اسم ملف مناسب من أي رابط (ديسكورد CDN / media / أي استضافة)."""
+    if filename and "." in filename:
+        return filename
+    path = (url or "").split("?")[0].rstrip("/")
+    name = path.split("/")[-1] if path else ""
+    if name and "." in name:
+        return name
+    return "video.mp4"
+
+
 async def _attachment_as_file(url: str, filename: str | None = None) -> discord.File | None:
-    """يحمّل رابط المرفق ويرجّعه كـ File حتى ديسكورد يعرضه كفيديو مش كرابط."""
+    """يحمّل أي رابط فيديو (بما فيه Copy Link من ديسكورد) ويرسله كمرفق."""
     if not url:
         return None
-    name = filename or url.split("?")[0].rstrip("/").split("/")[-1] or "video.mp4"
+    url = url.strip()
+    name = _guess_video_filename(url, filename)
+    lower = name.lower()
+    if not any(lower.endswith(ext) for ext in _VIDEO_EXTS):
+        name = f"{name}.mp4" if name else "video.mp4"
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+        timeout = aiohttp.ClientTimeout(total=60)
+        headers = {"User-Agent": "Mozilla/5.0"}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(url, timeout=timeout, allow_redirects=True) as resp:
                 if resp.status != 200:
                     return None
                 data = await resp.read()
@@ -220,23 +237,13 @@ class EmbedPanelSystem(commands.Cog):
         video_url = None
         video_filename = None
         if response_video is not None:
-            content_type = (response_video.content_type or "").lower()
-            fname = (response_video.filename or "video.mp4").lower()
-            is_video = content_type.startswith("video/") or any(
-                fname.endswith(ext) for ext in _VIDEO_EXTS
-            )
-            if not is_video:
-                await interaction.response.send_message(
-                    "❌ `response_video` لازم يكون ملف فيديو (mp4 / mov / webm).",
-                    ephemeral=True,
-                )
-                return
             if response_video.size and response_video.size > _MAX_VIDEO_BYTES:
                 await interaction.response.send_message(
-                    f"❌ الفيديو كبير (أقصى شي حوالي {_MAX_VIDEO_BYTES // (1024 * 1024)}MB).",
+                    f"❌ الملف كبير (أقصى شي حوالي {_MAX_VIDEO_BYTES // (1024 * 1024)}MB).",
                     ephemeral=True,
                 )
                 return
+            # نقبل أي مرفق؛ العرض يكون كفيديو عند الإرسال
             video_url = response_video.url
             video_filename = response_video.filename or "video.mp4"
 
