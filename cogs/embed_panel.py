@@ -1,9 +1,38 @@
+import logging
+from io import BytesIO
+
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from utils.storage import Storage
 from utils.embeds import branded_embed, CREDITS_TEXT
+
+logger = logging.getLogger(__name__)
+
+# حد رفع فيديو (100MB) — مناسب لسيرفر Level 3 / بوست عالي
+_MAX_VIDEO_BYTES = 100 * 1024 * 1024
+_VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
+
+
+async def _attachment_as_file(url: str, filename: str | None = None) -> discord.File | None:
+    """يحمّل رابط المرفق ويرجّعه كـ File حتى ديسكورد يعرضه كفيديو مش كرابط."""
+    if not url:
+        return None
+    name = filename or url.split("?")[0].rstrip("/").split("/")[-1] or "video.mp4"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=30)) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.read()
+                if not data or len(data) > _MAX_VIDEO_BYTES:
+                    return None
+                return discord.File(BytesIO(data), filename=name)
+    except Exception:
+        logger.exception("failed to fetch media %s", url)
+        return None
 
 
 def _parse_color(color_str: str):
@@ -77,7 +106,32 @@ class PanelSelect(discord.ui.Select):
         if not option:
             await interaction.response.send_message("❌ هاد الخيار ما عاد موجود.", ephemeral=True)
             return
-        await interaction.response.send_message(embed=_build_option_embed(option), ephemeral=True)
+
+        embed = _build_option_embed(option)
+        files: list[discord.File] = []
+
+        # فيديو: يُرسل كمرفق حتى يظهر بلاير ديسكورد (مو مجرد رابط)
+        video_url = option.get("video_url")
+        if video_url:
+            await interaction.response.defer(ephemeral=True)
+            fname = option.get("video_filename") or "video.mp4"
+            video_file = await _attachment_as_file(video_url, fname)
+            if video_file:
+                files.append(video_file)
+            else:
+                embed.add_field(
+                    name="فيديو",
+                    value="⚠️ ما قدرت أحمّل الفيديو (الرابط منتهي أو الملف كبير). أعد رفعه من `/set-up-embed add-option`.",
+                    inline=False,
+                )
+            await interaction.followup.send(
+                embed=embed,
+                files=files or None,
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 class PanelView(discord.ui.View):
@@ -142,34 +196,81 @@ class EmbedPanelSystem(commands.Cog):
         response_title="عنوان الرسالة يلي بتطلع لما يختاروه",
         response_text="نص الرسالة يلي بتطلع لما يختاروه",
         response_image="صورة اختيارية تنحط برسالة هاد الخيار",
+        response_video="فيديو من المعرض (mp4/mov/webm) — يظهر كمشغّل مو كرابط",
     )
     @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
     async def add_option_cmd(
-        self, interaction: discord.Interaction, panel: str, label: str, response_title: str,
-        response_text: str, response_image: discord.Attachment = None
+        self,
+        interaction: discord.Interaction,
+        panel: str,
+        label: str,
+        response_title: str,
+        response_text: str,
+        response_image: discord.Attachment = None,
+        response_video: discord.Attachment = None,
     ):
         if len(label) > 25:
-            await interaction.response.send_message("❌ اسم الخيار طويل، أقصى شي 25 حرف (حد ديسكورد للقوائم المنسدلة).", ephemeral=True)
+            await interaction.response.send_message(
+                "❌ اسم الخيار طويل، أقصى شي 25 حرف (حد ديسكورد للقوائم المنسدلة).",
+                ephemeral=True,
+            )
             return
+
+        video_url = None
+        video_filename = None
+        if response_video is not None:
+            content_type = (response_video.content_type or "").lower()
+            fname = (response_video.filename or "video.mp4").lower()
+            is_video = content_type.startswith("video/") or any(
+                fname.endswith(ext) for ext in _VIDEO_EXTS
+            )
+            if not is_video:
+                await interaction.response.send_message(
+                    "❌ `response_video` لازم يكون ملف فيديو (mp4 / mov / webm).",
+                    ephemeral=True,
+                )
+                return
+            if response_video.size and response_video.size > _MAX_VIDEO_BYTES:
+                await interaction.response.send_message(
+                    f"❌ الفيديو كبير (أقصى شي حوالي {_MAX_VIDEO_BYTES // (1024 * 1024)}MB).",
+                    ephemeral=True,
+                )
+                return
+            video_url = response_video.url
+            video_filename = response_video.filename or "video.mp4"
+
         option = {
             "label": label,
             "title": response_title[:256],
             "text": response_text[:4000],
             "image_url": response_image.url if response_image else None,
+            "video_url": video_url,
+            "video_filename": video_filename,
         }
         result = await Storage.add_embed_option(interaction.guild.id, panel, option)
         if result == "not_found":
-            await interaction.response.send_message(f"❌ ما في بانل اسمه `{panel}`. شوف `/set-up-embed list`.", ephemeral=True)
+            await interaction.response.send_message(
+                f"❌ ما في بانل اسمه `{panel}`. شوف `/set-up-embed list`.",
+                ephemeral=True,
+            )
             return
         if result == "duplicate":
-            await interaction.response.send_message(f"❌ فيه خيار اسمه `{label}` أصلاً بهاد البانل.", ephemeral=True)
+            await interaction.response.send_message(
+                f"❌ فيه خيار اسمه `{label}` أصلاً بهاد البانل.",
+                ephemeral=True,
+            )
             return
         if result == "limit":
-            await interaction.response.send_message(f"❌ البانل وصل أقصى عدد خيارات ({Storage.MAX_OPTIONS_PER_PANEL}).", ephemeral=True)
+            await interaction.response.send_message(
+                f"❌ البانل وصل أقصى عدد خيارات ({Storage.MAX_OPTIONS_PER_PANEL}).",
+                ephemeral=True,
+            )
             return
+
+        extra = " · مع فيديو 🎬" if video_url else ""
         await interaction.response.send_message(
-            f"✅ تمت إضافة الخيار `{label}` لبانل `{panel}`.\n"
+            f"✅ تمت إضافة الخيار `{label}` لبانل `{panel}`{extra}.\n"
             f"إذا كان منشور قبل هيك، لازم تعيد `/set-up-embed publish` حتى يظهر الخيار الجديد بالقائمة.",
             ephemeral=True,
         )
