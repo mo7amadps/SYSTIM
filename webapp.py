@@ -1936,6 +1936,7 @@ async def embed_option_add(
     title: str = Form(""),
     text: str = Form(""),
     image_url: str = Form(""),
+    video_url: str = Form(""),
     color: str = Form("#5865F2"),
 ):
     redir = _require_auth(request)
@@ -1946,11 +1947,14 @@ async def embed_option_add(
     label = (label or "").strip()[:25]
     if not label:
         return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=اسم الخيار مطلوب", status_code=303)
+    vurl = (video_url or "").strip() or None
     option = {
         "label": label,
         "title": (title or label)[:256],
         "text": (text or "")[:4000],
         "image_url": (image_url or "").strip() or None,
+        "video_url": vurl,
+        "video_filename": (vurl.rstrip("/").split("/")[-1] if vurl else None) or "video.mp4",
         "color": _parse_hex_color(color),
     }
     result = await storage_ref.add_embed_option(int(guild_id), panel_id.strip(), option)
@@ -1990,6 +1994,7 @@ async def embed_option_update(
     title: str = Form(""),
     text: str = Form(""),
     image_url: str = Form(""),
+    video_url: str = Form(""),
     color: str = Form("#5865F2"),
 ):
     redir = _require_auth(request)
@@ -2000,6 +2005,7 @@ async def embed_option_update(
     new_label = (label or "").strip()[:25]
     if not new_label:
         return RedirectResponse(f"/guild/{guild_id}?tab=embed&ok=اسم الخيار مطلوب", status_code=303)
+    vurl = (video_url or "").strip() or None
     result = await storage_ref.update_embed_option(
         int(guild_id),
         panel_id.strip(),
@@ -2009,6 +2015,8 @@ async def embed_option_update(
             "title": (title or new_label)[:256],
             "text": (text or "")[:4000],
             "image_url": (image_url or "").strip() or None,
+            "video_url": vurl,
+            "video_filename": (vurl.rstrip("/").split("/")[-1] if vurl else None) or "video.mp4",
             "color": _parse_hex_color(color),
         },
     )

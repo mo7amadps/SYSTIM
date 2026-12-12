@@ -971,7 +971,7 @@ class Storage:
                 ):
                     return "duplicate"
                 target["label"] = new_label
-            for key in ("title", "text", "image_url", "color"):
+            for key in ("title", "text", "image_url", "video_url", "video_filename", "color"):
                 if key in updates:
                     target[key] = updates[key]
             _write(data)

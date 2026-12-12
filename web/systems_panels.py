@@ -383,13 +383,20 @@ def build_systems_html(guild, guild_id: str, conf: dict, role_picker, channel_pi
             opt_title = o.get("title") or ""
             opt_text = o.get("text") or ""
             opt_img = o.get("image_url") or ""
+            opt_video = o.get("video_url") or ""
             opt_color = oc or color_hex or "#5865F2"
+            video_html = (
+                f'<p class="muted" style="margin:4px 0">🎬 فيديو مرفق: <a href="{_esc(opt_video)}" target="_blank" rel="noopener">رابط</a></p>'
+                if opt_video
+                else ""
+            )
             opts_rows.append(
                 f'<div class="card" style="padding:14px;margin:10px 0;border-right:4px solid {_esc(opt_color)}">'
                 f'<div class="kv"><span>الخيار بالقائمة</span><b>{_esc(opt_label)}</b></div>'
                 f'<div class="kv"><span>عنوان الرد</span><b>{_esc(opt_title or "—")}</b></div>'
                 f'<p class="muted" style="margin:6px 0;white-space:pre-wrap">{_esc(opt_text[:200])}</p>'
                 f"{img_html}"
+                f"{video_html}"
                 f'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
                 f'<form method="post" action="/guild/{guild_id}/embed-option-remove" style="display:inline" '
                 f"onsubmit=\"return confirm('حذف الخيار؟');\">"
@@ -409,6 +416,8 @@ def build_systems_html(guild, guild_id: str, conf: dict, role_picker, channel_pi
                 f'<textarea name="text" rows="4" maxlength="4000" required style="width:100%;background:rgba(0,0,0,.25);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;color:var(--text);font-family:inherit">{_esc(opt_text)}</textarea></div>'
                 f'<div class="field"><label>رابط صورة الرد</label>'
                 f'<input type="url" name="image_url" value="{_esc(opt_img)}" placeholder="https://..."/></div>'
+                f'<div class="field"><label>رابط فيديو الرد (mp4 مباشر — يظهر كمشغّل مو كرابط نصي)</label>'
+                f'<input type="url" name="video_url" value="{_esc(opt_video)}" placeholder="https://.../video.mp4"/></div>'
                 f'<div class="field"><label>لون رد الخيار</label>'
                 f'<input type="color" value="{_esc(opt_color)}" onchange="this.form.color.value=this.value" style="width:48px;height:36px;border:none;background:transparent;vertical-align:middle"/>'
                 f'<input type="text" name="color" value="{_esc(opt_color)}" maxlength="7" style="width:110px;margin-inline-start:8px"/></div>'
@@ -446,6 +455,9 @@ def build_systems_html(guild, guild_id: str, conf: dict, role_picker, channel_pi
             f'<div class="field"><label>عنوان رسالة الرد</label><input type="text" name="title" required maxlength="256" placeholder="قوانين الشات"/></div>'
             f'<div class="field"><label>نص الرد</label><textarea name="text" rows="3" maxlength="4000" required style="width:100%;background:rgba(0,0,0,.25);border:1px solid var(--stroke);border-radius:12px;padding:10px 12px;color:var(--text);font-family:inherit"></textarea></div>'
             f'<div class="field"><label>رابط صورة الرد (اختياري)</label><input type="url" name="image_url" placeholder="https://..."/></div>'
+            f'<div class="field"><label>رابط فيديو الرد (اختياري — رابط مباشر mp4)</label>'
+            f'<input type="url" name="video_url" placeholder="https://.../video.mp4"/></div>'
+            f'<p class="muted" style="font-size:12px;margin-top:-6px">لرفع من المعرض استخدم أمر ديسكورد <code>/set-up-embed add-option</code> مع <code>response_video</code>.</p>'
             f'<div class="field"><label>لون رد الخيار</label>'
             f'<input type="color" value="#5865F2" onchange="this.form.color.value=this.value" style="width:48px;height:36px;border:none;background:transparent;vertical-align:middle"/>'
             f'<input type="text" name="color" value="#5865F2" maxlength="7" style="width:110px;margin-inline-start:8px"/></div>'
@@ -468,7 +480,7 @@ def build_systems_html(guild, guild_id: str, conf: dict, role_picker, channel_pi
 
     sections["embed"] = (
         f'<section class="card-head-row"><h2>🧩 بانلات الإمبد</h2>'
-        f'<p class="muted">أنشئ إمبد تفاعلي بقائمة منسدلة — كل خيار يرسل رد خاص (نص + صورة + لون)</p></section>'
+        f'<p class="muted">أنشئ إمبد تفاعلي بقائمة منسدلة — كل خيار يرسل رد خاص (نص + صورة/فيديو + لون)</p></section>'
         f'{create_card}'
         f'<section class="card-head-row" style="margin-top:20px"><h2>البانلات الحالية <span class="badge">{len(panels)}</span></h2></section>'
         f'{panels_html or empty_panels}'
